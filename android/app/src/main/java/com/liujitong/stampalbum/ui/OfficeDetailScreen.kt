@@ -1,0 +1,454 @@
+package com.liujitong.stampalbum.ui
+
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.AddAPhoto
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.liujitong.stampalbum.data.ImageRecord
+import com.liujitong.stampalbum.data.OfficialApi
+import com.liujitong.stampalbum.data.Office
+import com.liujitong.stampalbum.data.Postmark
+import com.liujitong.stampalbum.data.Repository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onChanged: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    var office by remember { mutableStateOf<Office?>(null) }
+    var postmark by remember { mutableStateOf<Postmark?>(null) }
+    var images by remember { mutableStateOf<List<ImageRecord>>(emptyList()) }
+    var reloadKey by remember { mutableIntStateOf(0) }
+    var downloading by remember { mutableStateOf(false) }
+    var showDeleteOffice by remember { mutableStateOf(false) }
+    var deleteImageId by remember { mutableStateOf<Long?>(null) }
+    var viewer by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
+    var diffs by remember { mutableStateOf<List<FieldDiff>?>(null) }
+    var askSuspect by remember { mutableStateOf(false) }
+    var currentValues by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var officialValues by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+
+    var province by remember { mutableStateOf("") }
+    var city by remember { mutableStateOf("") }
+    var county by remember { mutableStateOf("") }
+    var sitename by remember { mutableStateOf("") }
+    var suffix by remember { mutableStateOf("") }
+    var zipcode by remember { mutableStateOf("") }
+    var address by remember { mutableStateOf("") }
+    var jinrong by remember { mutableStateOf("否") }
+    var phone by remember { mutableStateOf("") }
+    var time by remember { mutableStateOf("") }
+    var statusRi by remember { mutableIntStateOf(0) }
+    var statusJing by remember { mutableIntStateOf(0) }
+    var note by remember { mutableStateOf("") }
+    var jingInfo by remember { mutableStateOf("") }
+
+    fun applyOffice(value: Office) {
+        province = value.province.orEmpty(); city = value.city.orEmpty(); county = value.county.orEmpty()
+        sitename = value.sitename.orEmpty(); suffix = value.suffix.orEmpty(); zipcode = value.zipcode.orEmpty()
+        address = value.address.orEmpty(); jinrong = value.jinrong.orEmpty().ifBlank { "否" }
+        phone = value.phone.orEmpty(); time = value.time.orEmpty()
+    }
+
+    LaunchedEffect(officeId, reloadKey) {
+        val loaded = withContext(Dispatchers.IO) {
+            val o = repo.office(officeId)
+            val pm = repo.postmark(officeId)
+            val imgs = repo.images(officeId)
+            Triple(o, pm, imgs)
+        }
+        office = loaded.first
+        postmark = loaded.second
+        images = loaded.third
+        loaded.first?.let { applyOffice(it) }
+        loaded.second?.let {
+            statusRi = it.statusRi; statusJing = it.statusJing
+            note = it.note.orEmpty(); jingInfo = it.jingInfo.orEmpty()
+        }
+    }
+
+    fun saveInfo(extra: (() -> Unit)? = null) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                repo.saveOffice(officeId, province.trim(), city.trim(), county.trim(), sitename.trim(),
+                    suffix.trim(), zipcode.trim(), address.trim(), jinrong, phone.trim(), time.trim())
+            }
+            extra?.invoke()
+            reloadKey++
+            onChanged()
+            snackbar.showSnackbar("邮局信息已保存")
+        }
+    }
+
+    fun readUri(uri: Uri): ByteArray? = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+
+    val pickImages = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) scope.launch {
+            withContext(Dispatchers.IO) {
+                uris.forEach { uri -> readUri(uri)?.let { repo.addImage(officeId, it) } }
+            }
+            reloadKey++
+            onChanged()
+            snackbar.showSnackbar("已添加 ${uris.size} 张图片")
+        }
+    }
+    var cameraFile by remember { mutableStateOf<File?>(null) }
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (ok) {
+            cameraFile?.takeIf { it.exists() }?.readBytes()?.let { bytes ->
+                scope.launch {
+                    withContext(Dispatchers.IO) { repo.addImage(officeId, bytes) }
+                    reloadKey++
+                    onChanged()
+                    snackbar.showSnackbar("已添加照片")
+                }
+            }
+        }
+    }
+    fun capture() {
+        val file = File(context.cacheDir, "camera_${System.currentTimeMillis()}.jpg")
+        cameraFile = file
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        takePicture.launch(uri)
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            TopAppBar(
+                title = { Text(sitename.ifBlank { "网点详情" }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showDeleteOffice = true }) {
+                        Icon(Icons.Outlined.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.error)
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        if (office == null) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(office?.region.orEmpty().ifBlank { "未填写行政区划" }, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("更新于 ${office?.updateTime ?: "-"}", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    StatusChip(statusRi, statusJing)
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("邮局基本信息", fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(province, { province = it }, label = { Text("省") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(city, { city = it }, label = { Text("市") }, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(county, { county = it }, label = { Text("县/区") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(zipcode, { zipcode = it }, label = { Text("邮编") }, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    OutlinedTextField(sitename, { sitename = it }, label = { Text("网点名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(suffix, { suffix = it }, label = { Text("名称后缀") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(jinrong, { jinrong = it }, label = { Text("金融业务") }, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    OutlinedTextField(address, { address = it }, label = { Text("地址") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(phone, { phone = it }, label = { Text("电话") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(time, { time = it }, label = { Text("营业时间") }, maxLines = 2, modifier = Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { saveInfo() }, modifier = Modifier.weight(1f)) { Text("保存修改") }
+                        OutlinedButton(
+                            enabled = !downloading,
+                            onClick = {
+                                if (province.isBlank() || city.isBlank() || county.isBlank() || sitename.isBlank()) {
+                                    scope.launch { snackbar.showSnackbar("请完善省、市、县、网点名称") }
+                                } else {
+                                    downloading = true
+                                    scope.launch {
+                                        val item = withContext(Dispatchers.IO) {
+                                            OfficialApi.fetchSingle(province.trim(), city.trim(), county.trim(), sitename.trim())
+                                        }
+                                        downloading = false
+                                        if (item == null) {
+                                            askSuspect = true
+                                        } else {
+                                            val f = OfficialApi.fields(item)
+                                            val current = mapOf(
+                                                "province" to province.trim(), "city" to city.trim(),
+                                                "county" to county.trim(), "sitename" to sitename.trim(),
+                                                "sitesuffix" to suffix.trim(), "zipcode" to zipcode.trim(),
+                                                "address" to address.trim(), "flagjr" to jinrong,
+                                                "phone" to phone.trim(), "time" to time.trim(),
+                                            )
+                                            val official = mapOf(
+                                                "province" to f.province, "city" to f.city, "county" to f.county,
+                                                "sitename" to f.sitename, "sitesuffix" to f.suffix,
+                                                "zipcode" to f.zipcode, "address" to f.address,
+                                                "flagjr" to f.jinrong, "phone" to f.phone, "time" to f.time,
+                                            )
+                                            val labels = mapOf(
+                                                "province" to "省", "city" to "市", "county" to "县",
+                                                "sitename" to "网点名称", "sitesuffix" to "名称后缀",
+                                                "zipcode" to "邮编", "address" to "地址",
+                                                "flagjr" to "金融业务", "phone" to "电话", "time" to "营业时间",
+                                            )
+                                            val list = labels.map { (k, label) ->
+                                                FieldDiff(k, label, current[k].orEmpty().ifBlank { "（空）" },
+                                                    official[k].orEmpty().ifBlank { "（空）" })
+                                            }.filter { it.current != it.official }
+                                            if (list.isEmpty()) {
+                                                snackbar.showSnackbar("数据已是最新")
+                                            } else diffs = list
+                                            if (list.isNotEmpty()) {
+                                                currentValues = current
+                                                officialValues = official
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            if (downloading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            else Text("从官网下载")
+                        }
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("跑戳记录", fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterDropdown("日戳状态", if (statusRi == 1) "已集" else "未集",
+                            listOf("未集", "已集"), { statusRi = if (it == "已集") 1 else 0 }, Modifier.weight(1f))
+                        FilterDropdown("景戳状态",
+                            when (statusJing) { 1 -> "已集"; 2 -> "本局无景戳"; else -> "未集" },
+                            listOf("未集", "已集", "本局无景戳"), {
+                                statusJing = when (it) { "已集" -> 1; "本局无景戳" -> 2; else -> 0 }
+                            }, Modifier.weight(1f))
+                    }
+                    OutlinedTextField(note, { note = it }, label = { Text("备注") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(jingInfo, { jingInfo = it }, label = { Text("景戳详细信息") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                    Button(onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { repo.savePostmark(officeId, statusRi, statusJing, note, jingInfo) }
+                            reloadKey++
+                            onChanged()
+                            snackbar.showSnackbar("跑戳记录已保存")
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) { Text("保存跑戳记录") }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("戳记图片", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                        Text("${images.size} 张", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (images.isEmpty()) {
+                        Text("还没有图片", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            images.forEach { image ->
+                                Box(Modifier.size(104.dp)) {
+                                    val bitmap = rememberImage(image.bytes, 320)
+                                    Box(
+                                        Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.surface)
+                                            .clickable { viewer = image.bytes to (sitename.ifBlank { "戳记图片" }) },
+                                    ) {
+                                        if (bitmap != null) {
+                                            Image(bitmap, null, contentScale = ContentScale.Fit,
+                                                modifier = Modifier.fillMaxSize().padding(2.dp))
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { deleteImageId = image.id },
+                                        modifier = Modifier.align(Alignment.TopEnd).size(28.dp)
+                                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50)),
+                                    ) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "删除", tint = Color.White,
+                                            modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { pickImages.launch("image/*") }, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.PhotoLibrary, contentDescription = null)
+                            Spacer(Modifier.width(6.dp)); Text("相册")
+                        }
+                        OutlinedButton(onClick = { capture() }, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.AddAPhoto, contentDescription = null)
+                            Spacer(Modifier.width(6.dp)); Text("拍照")
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+
+    if (showDeleteOffice) {
+        AlertDialog(
+            onDismissRequest = { showDeleteOffice = false },
+            title = { Text("删除网点") },
+            text = { Text("将同时删除其跑戳记录和图片，并通过同步传播到其他设备。确定继续吗？") },
+            confirmButton = {
+                Button(onClick = {
+                    showDeleteOffice = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { repo.deleteOffice(officeId) }
+                        onChanged()
+                        onBack()
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { showDeleteOffice = false }) { Text("取消") } },
+        )
+    }
+    deleteImageId?.let { imageId ->
+        AlertDialog(
+            onDismissRequest = { deleteImageId = null },
+            title = { Text("删除图片") },
+            text = { Text("确定删除这张图片吗？") },
+            confirmButton = {
+                Button(onClick = {
+                    deleteImageId = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { repo.deleteImage(imageId) }
+                        reloadKey++
+                        onChanged()
+                        snackbar.showSnackbar("图片已删除")
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { deleteImageId = null }) { Text("取消") } },
+        )
+    }
+    viewer?.let { (bytes, title) ->
+        FullImageDialog(rememberImage(bytes, 2200), title, office?.region.orEmpty(), { viewer = null })
+    }
+    if (askSuspect) {
+        AlertDialog(
+            onDismissRequest = { askSuspect = false },
+            title = { Text("未查询到数据") },
+            text = { Text("官网未查询到该网点。是否标记为疑似撤销（名称后缀添加“（疑似撤销）”）？") },
+            confirmButton = {
+                Button(onClick = {
+                    askSuspect = false
+                    if (!suffix.contains("（疑似撤销）")) suffix = suffix + "（疑似撤销）"
+                    saveInfo()
+                }) { Text("标记") }
+            },
+            dismissButton = { TextButton(onClick = { askSuspect = false }) { Text("取消") } },
+        )
+    }
+    diffs?.let { list ->
+        CompareDialog(list, onApply = { keys ->
+            val official = officialValues
+            keys.forEach { key ->
+                val value = official[key].orEmpty()
+                when (key) {
+                    "province" -> province = value; "city" -> city = value; "county" -> county = value
+                    "sitename" -> sitename = value; "sitesuffix" -> suffix = value
+                    "zipcode" -> zipcode = value; "address" -> address = value
+                    "flagjr" -> jinrong = value; "phone" -> phone = value; "time" -> time = value
+                }
+            }
+            diffs = null
+            saveInfo()
+        }, onDismiss = { diffs = null })
+    }
+}
+
+private var currentValues: Map<String, String> = emptyMap()
+private var officialValues: Map<String, String> = emptyMap()

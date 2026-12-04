@@ -1,0 +1,25 @@
+name: build-pc
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r pc/requirements.txt
+      - name: Build exe
+        run: python pc/build.py
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: StampAlbum-PC
+          path: dist/邮戳集邮册.exe
+          if-no-files-found: error

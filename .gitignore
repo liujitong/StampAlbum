@@ -1,0 +1,42 @@
+# ===== 私有数据：仅本地测试，禁止提交/上传 =====
+data/
+backups/
+exports/
+sync_exports/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+*.spec
+
+# ===== Android / Gradle =====
+.gradle/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+*.apk
+*.aab
+*.jks
+*.keystore
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+# 同步包与测试产物（可能包含私有数据）
+*.zip
+*.log
+android/.kotlin/
