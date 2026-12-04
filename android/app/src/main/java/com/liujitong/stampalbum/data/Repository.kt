@@ -171,6 +171,7 @@ class Repository(private val helper: StampDb) {
                     note = c.getString(c.getColumnIndexOrThrow("Note")),
                     jingInfo = c.getString(c.getColumnIndexOrThrow("JingInformation")),
                     updatedAt = c.getString(c.getColumnIndexOrThrow("UpdatedAt")),
+                    officeUid = c.getString(c.getColumnIndexOrThrow("PostOfficeUID")),
                 )
             }
         }
@@ -354,6 +355,112 @@ class Repository(private val helper: StampDb) {
     }
 
     fun sqlite(): SQLiteDatabase = db
+
+    fun allOffices(): List<Office> {
+        val list = mutableListOf<Office>()
+        val sql = """
+            SELECT p.*, pm."Status_ri", pm."Status_jing"
+            FROM "PostOfficeInformation" p
+            LEFT JOIN "Postmark" pm ON p."ID"=pm."PostOfficeID" AND pm."DeletedAt" IS NULL
+            WHERE p."DeletedAt" IS NULL AND p."UID" IS NOT NULL
+            ORDER BY p."ID"
+        """.trimIndent()
+        db.rawQuery(sql, null).use { c -> while (c.moveToNext()) list.add(c.toOffice()) }
+        return list
+    }
+
+    fun allPostmarks(): List<Postmark> {
+        val list = mutableListOf<Postmark>()
+        db.rawQuery(
+            """
+            SELECT pm.*, p."UID" AS office_uid FROM "Postmark" pm
+            JOIN "PostOfficeInformation" p ON p."ID"=pm."PostOfficeID"
+            WHERE p."DeletedAt" IS NULL AND pm."DeletedAt" IS NULL
+            """.trimIndent(), null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(Postmark(
+                    officeId = c.getLong(c.getColumnIndexOrThrow("PostOfficeID")),
+                    uid = c.getString(c.getColumnIndexOrThrow("UID")),
+                    statusRi = c.getInt(c.getColumnIndexOrThrow("Status_ri")),
+                    statusJing = c.getInt(c.getColumnIndexOrThrow("Status_jing")),
+                    note = c.getString(c.getColumnIndexOrThrow("Note")),
+                    jingInfo = c.getString(c.getColumnIndexOrThrow("JingInformation")),
+                    updatedAt = c.getString(c.getColumnIndexOrThrow("UpdatedAt")),
+                    officeUid = c.getString(c.getColumnIndexOrThrow("office_uid")),
+                ))
+            }
+        }
+        return list
+    }
+
+    private val officeColumnMap = mapOf(
+        "province" to "Province", "city" to "City", "county" to "County",
+        "sitename" to "Sitename", "zipcode" to "ZipCode", "jinrong" to "Jinrong",
+        "address" to "Address", "phone" to "Phone", "time" to "Time",
+        "site_suffix" to "SiteSuffix",
+    )
+
+    fun applyLanOffice(uid: String, fields: Map<String, String?>, full: Boolean) {
+        val now = StampDb.nowIso()
+        val today = LocalDate.now().toString()
+        val existing = db.rawQuery("SELECT ID FROM PostOfficeInformation WHERE UID=?", arrayOf(uid)).use {
+            if (it.moveToFirst()) it.getLong(0) else null
+        }
+        if (existing != null) {
+            val values = ContentValues()
+            fields.forEach { (key, value) ->
+                officeColumnMap[key]?.let { column ->
+                    if (value == null) values.putNull(column) else values.put(column, value)
+                }
+            }
+            if (values.size() > 0) {
+                values.put("Update_time", today); values.put("UpdatedAt", now)
+                db.update("PostOfficeInformation", values, "ID=?", arrayOf(existing.toString()))
+            }
+        } else if (full) {
+            val values = ContentValues()
+            officeColumnMap.forEach { (key, column) ->
+                val value = fields[key]
+                if (value == null) values.putNull(column) else values.put(column, value)
+            }
+            values.put("UID", uid); values.put("Update_time", today); values.put("UpdatedAt", now)
+            db.insert("PostOfficeInformation", null, values)
+        }
+    }
+
+    fun applyLanPostmark(officeUid: String, uid: String?, fields: Map<String, String?>, full: Boolean) {
+        val office = db.rawQuery("SELECT ID FROM PostOfficeInformation WHERE UID=?", arrayOf(officeUid)).use {
+            if (it.moveToFirst()) it.getLong(0) else null
+        } ?: return
+        val now = StampDb.nowIso()
+        val today = LocalDate.now().toString()
+        val existing = db.rawQuery(
+            "SELECT PostOfficeID FROM Postmark WHERE UID=? OR PostOfficeID=?",
+            arrayOf(uid ?: "", office.toString())
+        ).use { if (it.moveToFirst()) it.getLong(0) else null }
+        val values = ContentValues()
+        fields.forEach { (key, value) ->
+            when (key) {
+                "status_ri" -> values.put("Status_ri", value?.toIntOrNull() ?: 0)
+                "status_jing" -> values.put("Status_jing", value?.toIntOrNull() ?: 0)
+                "note" -> if (value == null) values.putNull("Note") else values.put("Note", value)
+                "jing_information" -> if (value == null) values.putNull("JingInformation") else values.put("JingInformation", value)
+            }
+        }
+        if (existing != null) {
+            if (values.size() > 0) {
+                values.put("Update_time", today); values.put("UpdatedAt", now)
+                db.update("Postmark", values, "PostOfficeID=?", arrayOf(existing.toString()))
+            }
+        } else if (full) {
+            values.put("PostOfficeID", office)
+            values.put("UID", uid ?: StampDb.uuid())
+            values.put("PostOfficeUID", officeUid)
+            values.put("Update_time", today); values.put("UpdatedAt", now)
+            db.insertWithOnConflict("Postmark", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
 
     fun databaseFile() = db.path
 }

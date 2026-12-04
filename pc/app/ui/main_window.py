@@ -11,6 +11,7 @@ from qfluentwidgets import (
 
 from ..config import APP_NAME, resource_path, save_settings
 from .gallery_page import GalleryPage
+from .lan_page import LanPage
 from .offices_page import OfficesPage
 from .settings_page import SettingsPage
 from .theme import apply_page_background
@@ -43,16 +44,18 @@ class MainWindow(FluentWindow):
         self.stats_page = StatsPage(db_path, self)
         self.gallery_page = GalleryPage(db_path, self)
         self.sync_page = SyncPage(db_path, self)
+        self.lan_page = LanPage(db_path, self)
         self.settings_page = SettingsPage(db_path, settings, self)
 
         self.addSubInterface(self.offices_page, FIF.LIBRARY, "网点管理")
         self.addSubInterface(self.stats_page, FIF.PIE_SINGLE, "统计")
         self.addSubInterface(self.gallery_page, FIF.PHOTO, "戳卡画廊")
         self.addSubInterface(self.sync_page, FIF.SYNC, "数据同步")
+        self.addSubInterface(self.lan_page, FIF.SHARE, "局域网互传")
         self.addSubInterface(self.settings_page, FIF.SETTING, "设置",
                              position=NavigationItemPosition.BOTTOM)
         for page in [self.offices_page, self.stats_page, self.gallery_page,
-                     self.sync_page, self.settings_page]:
+                     self.sync_page, self.lan_page, self.settings_page]:
             apply_page_background(page, page.objectName())
         self.apply_theme(theme_key, refresh=False)
         self.navigationInterface.expand(useAni=False)
@@ -64,7 +67,7 @@ class MainWindow(FluentWindow):
         self.settings["theme"] = key
         self.setBackgroundColor(QColor("#202020") if isDarkTheme() else QColor("#F3F3F3"))
         for page in [self.offices_page, self.stats_page, self.gallery_page,
-                     self.sync_page, self.settings_page]:
+                     self.sync_page, self.lan_page, self.settings_page]:
             apply_page_background(page, page.objectName())
         if refresh:
             for page in [self.offices_page, self.stats_page, self.gallery_page, self.settings_page]:
@@ -82,6 +85,8 @@ class MainWindow(FluentWindow):
             self.gallery_page.load_images()
         elif page is self.sync_page:
             self.sync_page.refresh()
+        elif page is self.lan_page:
+            self.lan_page.poll()
         elif page is self.settings_page:
             self.settings_page.refresh()
 
@@ -116,6 +121,7 @@ class MainWindow(FluentWindow):
         self.update()
 
     def closeEvent(self, event):
+        self.lan_page.shutdown()
         self.settings["page_size"] = self.offices_page.page_size
         save_settings(self.settings)
         super().closeEvent(event)

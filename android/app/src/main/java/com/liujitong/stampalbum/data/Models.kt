@@ -31,6 +31,7 @@ data class Postmark(
     val note: String?,
     val jingInfo: String?,
     val updatedAt: String?,
+    val officeUid: String? = null,
 )
 
 data class ImageRecord(

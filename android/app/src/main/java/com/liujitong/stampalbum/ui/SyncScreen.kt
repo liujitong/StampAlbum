@@ -65,6 +65,7 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
     var preview by remember { mutableStateOf<MergeReport?>(null) }
     var importResult by remember { mutableStateOf<MergeReport?>(null) }
     var error by remember { mutableStateOf("") }
+    var showLan by remember { mutableStateOf(false) }
 
     LaunchedEffect(version) {
         val result = withContext(Dispatchers.IO) {
@@ -248,6 +249,17 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
             }
 
             Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("局域网互传", fontWeight = FontWeight.SemiBold)
+                    Text("电脑与手机在同一 Wi-Fi 时，直接对比文字字段，逐项选择覆盖方向；不需要先导出文件。",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(onClick = { showLan = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        Text("连接电脑，逐项互传")
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("说明", fontWeight = FontWeight.SemiBold)
                     Text("· 数据库 Post.db 是私有数据，不会进入 Git，也不会上传。", fontSize = 12.sp)
@@ -257,5 +269,8 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
             }
             Spacer(Modifier.height(12.dp))
         }
+    }
+    if (showLan) {
+        LanSyncDialog(repo = repo, onDismiss = { showLan = false }, onChanged = onChanged)
     }
 }

@@ -40,3 +40,12 @@ Thumbs.db
 *.zip
 *.log
 android/.kotlin/
+# 签名与令牌（严禁提交）
+/android/keystore.properties
+/android/*.jks
+/android/*.keystore
+/pc/signing.properties
+/pc/signing/
+*.pfx
+*.p12
+/secrets/
