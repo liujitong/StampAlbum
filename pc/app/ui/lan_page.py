@@ -6,11 +6,11 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QVBoxLayout, QWidget
 
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, PrimaryPushButton, PushButton,
-    StrongBodyLabel, isDarkTheme,
+    BodyLabel, CaptionLabel, CardWidget, ComboBox, PrimaryPushButton, PushButton,
+    StrongBodyLabel,
 )
 
-from ..lan import LanServer
+from ..lan import LanServer, lan_addresses
 from .dialogs import toast
 from .widgets import PageHeader
 
@@ -22,6 +22,7 @@ class LanPage(QWidget):
         self.server: LanServer | None = None
         self.setObjectName("lanPage")
         self.build_ui()
+        self.refresh_adapters()
         self.timer = QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.poll)
@@ -44,6 +45,18 @@ class LanPage(QWidget):
         self.state_label = CaptionLabel("未启动", self)
         title_row.addWidget(self.state_label)
         status_layout.addLayout(title_row)
+
+        adapter_row = QHBoxLayout()
+        adapter_row.addWidget(BodyLabel("网卡", self))
+        self.adapter_combo = ComboBox(self)
+        self.adapter_combo.setMinimumWidth(300)
+        adapter_row.addWidget(self.adapter_combo, 1)
+        self.adapter_btn = PushButton("刷新网卡", self)
+        self.adapter_btn.clicked.connect(self.refresh_adapters)
+        adapter_row.addWidget(self.adapter_btn)
+        status_layout.addLayout(adapter_row)
+        status_layout.addWidget(CaptionLabel(
+            "电脑有多个网卡时，请选择与手机同一 Wi-Fi/同一网段的网卡；服务会绑定该网卡地址。", self))
 
         info_row = QHBoxLayout()
         left = QVBoxLayout()
@@ -100,11 +113,29 @@ class LanPage(QWidget):
         self.pin_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
 
+    def refresh_adapters(self):
+        current = self.adapter_combo.currentData() if self.adapter_combo.count() else None
+        addresses = lan_addresses()
+        self.adapter_combo.blockSignals(True)
+        self.adapter_combo.clear()
+        for name, ip in addresses:
+            self.adapter_combo.addItem(f"{name} · {ip}", userData=ip)
+        if current:
+            index = self.adapter_combo.findData(current)
+            if index >= 0:
+                self.adapter_combo.setCurrentIndex(index)
+        self.adapter_combo.blockSignals(False)
+        self.start_btn.setEnabled(self.adapter_combo.count() > 0)
+
     def start_server(self):
         if self.server and self.server.running:
             return
+        bind_ip = self.adapter_combo.currentData() or ""
+        if not bind_ip:
+            toast(self, "warning", "请选择网卡", "没有找到可用的 IPv4 网卡，请连接 Wi-Fi 后刷新")
+            return
         try:
-            self.server = LanServer(self.db_path)
+            self.server = LanServer(self.db_path, bind_ip=bind_ip)
             self.server.start()
         except Exception as exc:
             self.server = None
@@ -117,6 +148,8 @@ class LanPage(QWidget):
         self.stop_btn.setEnabled(True)
         self.pin_btn.setEnabled(True)
         self.copy_btn.setEnabled(True)
+        self.adapter_combo.setEnabled(False)
+        self.adapter_btn.setEnabled(False)
         self.log_view.clear()
         self.poll()
         toast(self, "success", "互传服务已启动",
@@ -134,6 +167,8 @@ class LanPage(QWidget):
         self.stop_btn.setEnabled(False)
         self.pin_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
+        self.adapter_combo.setEnabled(True)
+        self.adapter_btn.setEnabled(True)
 
     def rotate_pin(self):
         if self.server and self.server.running:

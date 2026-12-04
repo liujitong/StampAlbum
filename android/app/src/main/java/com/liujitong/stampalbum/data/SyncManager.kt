@@ -112,15 +112,17 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
             }
         }
         val imageRows = mutableListOf<ImageRow>()
-        db.rawQuery("SELECT * FROM Image ORDER BY ID", null).use { c ->
+        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt FROM Image ORDER BY ID", null).use { c ->
             while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val deleted = c.text("DeletedAt")
                 imageRows.add(ImageRow(
                     uid = c.text("UID") ?: StampDb.uuid(),
                     officeUid = c.text("PostOfficeUID"),
                     sha = c.text("SHA256"),
                     updatedAt = c.text("UpdatedAt"),
-                    deletedAt = c.text("DeletedAt"),
-                    bytes = if (c.isNull(c.getColumnIndexOrThrow("img"))) null else c.getBlob(c.getColumnIndexOrThrow("img")),
+                    deletedAt = deleted,
+                    bytes = if (deleted == null) repo.imageBytes(id) else null,
                 ))
             }
         }
@@ -131,7 +133,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "2.0.0")
+                put("app_version", "2.0.1")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")

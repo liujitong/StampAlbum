@@ -189,12 +189,13 @@ fun decodeSampled(bytes: ByteArray, maxSize: Int): ImageBitmap? {
     return try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
         while (bounds.outWidth / sample > maxSize || bounds.outHeight / sample > maxSize) sample *= 2
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
         bitmap.asImageBitmap()
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         null
     }
 }

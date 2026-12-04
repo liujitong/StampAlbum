@@ -31,6 +31,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import com.liujitong.stampalbum.data.GalleryImage
 import com.liujitong.stampalbum.data.Repository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 
@@ -49,19 +51,30 @@ fun GalleryScreen(repo: Repository, version: Int) {
     var pageSize by rememberSaveable { mutableIntStateOf(12) }
     var total by remember { mutableIntStateOf(0) }
     var images by remember { mutableStateOf<List<GalleryImage>>(emptyList()) }
+    var thumbs by remember { mutableStateOf<Map<Long, androidx.compose.ui.graphics.ImageBitmap?>>(emptyMap()) }
     var loading by remember { mutableStateOf(false) }
-    var viewer by remember { mutableStateOf<GalleryImage?>(null) }
+    var viewer by remember { mutableStateOf<Pair<GalleryImage, androidx.compose.ui.graphics.ImageBitmap?>?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     LaunchedEffect(version, page, pageSize) {
         loading = true
-        val result = withContext(Dispatchers.IO) {
-            repo.gallery(pageSize, page * pageSize) to repo.galleryCount()
-        }
-        images = result.first
-        total = result.second
-        val pages = max(1, (total + pageSize - 1) / pageSize)
+        val count = withContext(Dispatchers.IO) { repo.galleryCount() }
+        total = count
+        val pages = max(1, (count + pageSize - 1) / pageSize)
         if (page >= pages) page = pages - 1
+        images = withContext(Dispatchers.IO) { repo.gallery(pageSize, page * pageSize) }
+        thumbs = emptyMap()
         loading = false
+    }
+
+    LaunchedEffect(images) {
+        // 单张顺序读取大图，避免 12 张原图同时进入内存；缩略图会逐步出现。
+        for (image in images) {
+            val bitmap = withContext(Dispatchers.IO) {
+                repo.imageBytes(image.id)?.let { decodeSampled(it, 420) }
+            }
+            thumbs = thumbs + (image.id to bitmap)
+        }
     }
 
     Scaffold(topBar = {
@@ -85,7 +98,14 @@ fun GalleryScreen(repo: Repository, version: Int) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(images, key = { it.id }) { image ->
-                        GalleryCard(image) { viewer = image }
+                        GalleryCard(image, thumbs[image.id]) {
+                            scope.launch {
+                                val bitmap = withContext(Dispatchers.IO) {
+                                    repo.image(image.id)?.let { decodeSampled(it, 2000) }
+                                }
+                                viewer = image to bitmap
+                            }
+                        }
                     }
                 }
             }
@@ -101,9 +121,9 @@ fun GalleryScreen(repo: Repository, version: Int) {
         }
     }
 
-    viewer?.let { image ->
+    viewer?.let { (image, bitmap) ->
         FullImageDialog(
-            bitmap = rememberImage(image.bytes, 2200),
+            bitmap = bitmap,
             title = image.sitename ?: "戳卡图片",
             subtitle = image.region,
             onDismiss = { viewer = null },
@@ -112,14 +132,16 @@ fun GalleryScreen(repo: Repository, version: Int) {
 }
 
 @Composable
-private fun GalleryCard(image: GalleryImage, onClick: () -> Unit) {
+private fun GalleryCard(image: GalleryImage, bitmap: androidx.compose.ui.graphics.ImageBitmap?, onClick: () -> Unit) {
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column {
             Box(Modifier.fillMaxWidth().height(160.dp).background(MaterialTheme.colorScheme.surface),
                 contentAlignment = Alignment.Center) {
-                val bitmap = rememberImage(image.bytes, 520)
                 if (bitmap != null) {
-                    Image(bitmap, null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                    Image(bitmap, null, contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().padding(4.dp))
+                } else {
+                    Text("图片加载失败", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
             Column(Modifier.padding(8.dp)) {

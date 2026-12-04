@@ -102,10 +102,12 @@ data/、backups/、*.db、*.zip 只用于本机测试，不会提交或上传。
 
 ## 下载
 
-- GitHub Release：https://github.com/liujitong/StampAlbum/releases/tag/v2.0.0
-- Gitee Release：https://gitee.com/liujitong/StampAlbum/releases/tag/v2.0.0
+- GitHub Release：https://github.com/liujitong/StampAlbum/releases/tag/v2.0.1
+- Gitee Release：https://gitee.com/liujitong/StampAlbum/releases/tag/v2.0.1
 
-资产：StampAlbum-2.0.0-PC.exe（64MB，自签名）、StampAlbum-2.0.0-Android.apk（12MB，正式签名）、SHA256SUMS.txt。
+资产：StampAlbum-2.0.1-PC.exe（64MB，自签名）、StampAlbum-2.0.1-Android.apk（12MB，正式签名）、SHA256SUMS.txt。
+
+2.0.1 修复：安卓画廊读取超过 2MB 的原图时触发 SQLiteBlobTooBigException 闪退；改为分块读取大图并按可见顺序渐进加载缩略图。PC 局域网互传新增网卡选择，多网卡时默认选择 WLAN，可手动切换。
 
 ## 版本管理
 

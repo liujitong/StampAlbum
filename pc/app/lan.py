@@ -29,6 +29,33 @@ POSTMARK_KEYS = {
 }
 
 
+def lan_addresses() -> list[tuple[str, str]]:
+    """返回 (网卡名称, IPv4)，优先无线网卡。"""
+    result: list[tuple[str, str]] = []
+    try:
+        import psutil
+        for name, addresses in psutil.net_if_addrs().items():
+            for address in addresses:
+                if address.family == socket.AF_INET:
+                    ip = address.address
+                    if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                        result.append((name, ip))
+    except Exception:
+        pass
+    if not result:
+        try:
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if ip and not ip.startswith("127."):
+                    result.append((socket.gethostname(), ip))
+        except Exception:
+            pass
+    def score(item):
+        name = item[0].lower()
+        return (0 if ("wi-fi" in name or "wifi" in name or "wlan" in name or "无线" in item[0]) else 1,
+                item[1])
+    return sorted(set(result), key=score)
+
+
 def local_ip() -> str:
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -45,9 +72,10 @@ def local_ip() -> str:
 
 
 class LanServer:
-    def __init__(self, db_path: str, port: int = LAN_PORT):
+    def __init__(self, db_path: str, port: int = LAN_PORT, bind_ip: str | None = None):
         self.db_path = db_path
         self.port = port
+        self.bind_ip = bind_ip or "0.0.0.0"
         self.pin = self._new_pin()
         self.token = secrets.token_hex(16)
         self.httpd: Optional[ThreadingHTTPServer] = None
@@ -59,7 +87,7 @@ class LanServer:
         self._lock = threading.Lock()
         self.connections = 0
         self.applied = 0
-        self.ip = local_ip()
+        self.ip = self.bind_ip if self.bind_ip not in ("", "0.0.0.0") else local_ip()
 
     @staticmethod
     def _new_pin() -> str:
@@ -165,7 +193,7 @@ class LanServer:
                     self._send(404, {"error": "not found"})
 
         try:
-            self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+            self.httpd = ThreadingHTTPServer((self.bind_ip, self.port), Handler)
             self.httpd.daemon_threads = True
         except OSError as exc:
             raise RuntimeError(f"无法监听端口 {self.port}：{exc}") from exc
@@ -201,7 +229,7 @@ class LanServer:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", DISCOVERY_PORT))
+            sock.bind((self.bind_ip if self.bind_ip not in ("", "0.0.0.0") else "", DISCOVERY_PORT))
             sock.settimeout(1.0)
             self.discovery_socket = sock
         except OSError as exc:

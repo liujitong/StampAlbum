@@ -257,7 +257,7 @@ fun LanSyncDialog(repo: Repository, onDismiss: () -> Unit, onChanged: () -> Unit
                         }
                         Text("步骤：电脑打开“局域网互传”并启动服务 → 手机连接同一 Wi-Fi → 输入电脑显示的 6 位配对码 → 逐项选择覆盖方向。",
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("首次连接如被 Windows 防火墙拦截，请允许专用网络访问。互传不包含戳图，戳图请用同步包。",
+                        Text("电脑有多个网卡时，请在电脑端选择与手机同一 Wi-Fi 的网卡；自动发现失败时手动输入该网卡 IP。互传不包含戳图，戳图请用同步包。",
                             fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                     }

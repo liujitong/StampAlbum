@@ -1,5 +1,7 @@
 package com.liujitong.stampalbum.data
 
+import android.graphics.Bitmap
+
 data class Office(
     val id: Long,
     val uid: String,
@@ -47,7 +49,7 @@ data class GalleryImage(
     val city: String?,
     val county: String?,
     val sitename: String?,
-    val bytes: ByteArray,
+    val bitmap: Bitmap?,
 ) {
     val region: String
         get() = listOfNotNull(province, city, county).filter { it.isNotBlank() }.joinToString(" ")

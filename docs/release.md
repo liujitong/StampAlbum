@@ -37,7 +37,7 @@ PC 签名：
 
 ## 发布
 
-- 版本：2.0.0，标签 v2.0.0。
-- GitHub Release 资产：StampAlbum-2.0.0-PC.exe、StampAlbum-2.0.0-Android.apk、SHA256SUMS.txt。
+- 版本：2.0.1，标签 v2.0.1。
+- GitHub Release 资产：StampAlbum-2.0.1-PC.exe、StampAlbum-2.0.1-Android.apk、SHA256SUMS.txt。
 - Gitee Release 资产同上；Gitee 单附件大小有限制，如 exe 超限则至少上传 APK 与校验文件。
 - 数据库、备份、同步包、keystore、pfx、令牌不得上传。

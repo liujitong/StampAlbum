@@ -199,22 +199,50 @@ class Repository(private val helper: StampDb) {
     fun images(officeId: Long): List<ImageRecord> {
         val list = mutableListOf<ImageRecord>()
         db.rawQuery(
-            "SELECT ID, UID, img FROM Image WHERE PostOfficeID=? AND DeletedAt IS NULL AND img IS NOT NULL ORDER BY ID",
+            "SELECT ID, UID FROM Image WHERE PostOfficeID=? AND DeletedAt IS NULL AND img IS NOT NULL ORDER BY ID",
             arrayOf(officeId.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                val bytes = c.getBlob(2) ?: continue
-                list.add(ImageRecord(c.getLong(0), c.getString(1), bytes))
+                val id = c.getLong(0)
+                val bytes = imageBytes(id) ?: continue
+                list.add(ImageRecord(id, c.getString(1), bytes))
             }
         }
         return list
     }
 
-    fun image(id: Long): ByteArray? {
-        db.rawQuery("SELECT img FROM Image WHERE ID=? AND DeletedAt IS NULL", arrayOf(id.toString())).use { c ->
-            return if (c.moveToFirst()) c.getBlob(0) else null
+    /**
+     * Android CursorWindow 每行约 2MB；原图经常超过该限制，直接 SELECT img 会抛
+     * SQLiteBlobTooBigException。这里按 512KB 分块读取，避免画廊/同步导出闪退。
+     */
+    fun imageBytes(id: Long): ByteArray? {
+        val length = db.rawQuery("SELECT length(img) FROM Image WHERE ID=? AND DeletedAt IS NULL",
+            arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
         }
+        if (length <= 0L) return null
+        if (length <= 1_500_000L) {
+            db.rawQuery("SELECT img FROM Image WHERE ID=? AND DeletedAt IS NULL", arrayOf(id.toString())).use { c ->
+                return if (c.moveToFirst()) c.getBlob(0) else null
+            }
+        }
+        val out = java.io.ByteArrayOutputStream(length.toInt())
+        val chunkSize = 512 * 1024
+        var offset = 1L
+        while (offset <= length) {
+            val size = minOf(chunkSize.toLong(), length - offset + 1).toInt()
+            db.rawQuery(
+                "SELECT substr(img, ?, ?) FROM Image WHERE ID=? AND DeletedAt IS NULL",
+                arrayOf(offset.toString(), size.toString(), id.toString())
+            ).use { c ->
+                if (c.moveToFirst()) c.getBlob(0)?.let { out.write(it) }
+            }
+            offset += size
+        }
+        return out.toByteArray()
     }
+
+    fun image(id: Long): ByteArray? = imageBytes(id)
 
     fun addImage(officeId: Long, bytes: ByteArray): Long {
         val office = office(officeId)
@@ -329,15 +357,14 @@ class Repository(private val helper: StampDb) {
         val list = mutableListOf<GalleryImage>()
         db.rawQuery(
             """
-            SELECT i.ID, i.img, p.ID, p.Province, p.City, p.County, p.Sitename
+            SELECT i.ID, p.ID, p.Province, p.City, p.County, p.Sitename
             FROM Image i JOIN PostOfficeInformation p ON i.PostOfficeID=p.ID
             WHERE p.DeletedAt IS NULL AND i.DeletedAt IS NULL AND i.img IS NOT NULL
             ORDER BY i.ID DESC LIMIT ? OFFSET ?
             """.trimIndent(), arrayOf(limit.toString(), offset.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                val bytes = c.getBlob(1) ?: continue
-                list.add(GalleryImage(c.getLong(0), c.getLong(2), c.getString(3), c.getString(4), c.getString(5), c.getString(6), bytes))
+                list.add(GalleryImage(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), null))
             }
         }
         return list
