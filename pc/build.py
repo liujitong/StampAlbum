@@ -8,6 +8,7 @@ from pathlib import Path
 import PyInstaller.__main__
 
 ROOT = Path(__file__).resolve().parent
+APP_ROOT = ROOT.parent
 RES = ROOT / "resources"
 ICON = RES / "邮戳.ico"
 
@@ -18,10 +19,13 @@ args = [
     "--windowed",
     "--clean",
     "--noconfirm",
-    "--collect-all=qfluentwidgets",
-    f"--distpath={ROOT / 'dist'}",
-    f"--workpath={ROOT / 'build'}",
-    f"--specpath={ROOT / 'build'}",
+    "--collect-data=qfluentwidgets",
+    "--exclude-module=PyQt5",
+    "--exclude-module=PyQt6",
+    "--exclude-module=PySide2",
+    f"--distpath={APP_ROOT / 'dist'}",
+    f"--workpath={APP_ROOT / 'build'}",
+    f"--specpath={APP_ROOT / 'build'}",
     f"--add-data={RES / '邮戳 (1).png'};resources",
     f"--add-data={RES / '邮戳.ico'};resources",
 ]
