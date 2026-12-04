@@ -100,6 +100,13 @@ data/、backups/、*.db、*.zip 只用于本机测试，不会提交或上传。
 - 统计一致性：完成度与跑戳统计只统计未删除网点及其有效记录。
 - 图片校验：迁移时为图片补 SHA256，同步包按 UID + SHA 校验，重复导入不重复插入。
 
+## 下载
+
+- GitHub Release：https://github.com/liujitong/StampAlbum/releases/tag/v2.0.0
+- Gitee Release：https://gitee.com/liujitong/StampAlbum/releases/tag/v2.0.0
+
+资产：StampAlbum-2.0.0-PC.exe（64MB，自签名）、StampAlbum-2.0.0-Android.apk（12MB，正式签名）、SHA256SUMS.txt。
+
 ## 版本管理
 
 - GitHub：https://github.com/liujitong/StampAlbum

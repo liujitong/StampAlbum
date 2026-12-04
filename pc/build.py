@@ -35,6 +35,16 @@ args = [
     f"--add-data={RES / '邮戳 (1).png'};resources",
     f"--add-data={RES / '邮戳.ico'};resources",
 ]
+
+# 排除本机环境里与桌面端无关的大型可选依赖，避免 onefile 被 torch/scipy 等撑大。
+for module in [
+    "torch", "torchvision", "torchaudio", "tensorflow", "sklearn",
+    "scipy", "pandas", "numpy", "numba", "llvmlite", "onnxruntime",
+    "pyarrow", "geopandas", "pyogrio", "pyproj", "shapely", "fiona",
+    "rasterio", "matplotlib", "statsmodels", "xarray", "zarr", "numcodecs",
+    "h5py", "cv2", "IPython", "jupyter", "pydantic",
+]:
+    args.append(f"--exclude-module={module}")
 if ICON.exists():
     args.append(f"--icon={ICON}")
 PyInstaller.__main__.run(args)
