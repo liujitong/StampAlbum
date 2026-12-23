@@ -25,7 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AddAPhoto
+import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.PhotoLibrary
@@ -188,6 +190,20 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { repo.setFavorite(officeId) }
+                            reloadKey++
+                            onChanged()
+                        }
+                    }) {
+                        Icon(
+                            if (office?.favorite == true) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                            contentDescription = "收藏",
+                            tint = if (office?.favorite == true) MaterialTheme.colorScheme.tertiary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     IconButton(onClick = { showDeleteOffice = true }) {
                         Icon(Icons.Outlined.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.error)
                     }

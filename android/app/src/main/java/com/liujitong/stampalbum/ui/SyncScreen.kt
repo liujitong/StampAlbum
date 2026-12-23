@@ -1,9 +1,11 @@
 package com.liujitong.stampalbum.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,16 +14,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -36,10 +42,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liujitong.stampalbum.data.DbCounts
 import com.liujitong.stampalbum.data.ExportResult
+import com.liujitong.stampalbum.data.LanClient
+import com.liujitong.stampalbum.data.LanPeer
+import com.liujitong.stampalbum.data.LanSyncReport
 import com.liujitong.stampalbum.data.MergeReport
 import com.liujitong.stampalbum.data.Repository
 import com.liujitong.stampalbum.data.SyncManager
@@ -48,14 +58,71 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/**
+ * 数据同步（与 PC 端布局对应：同一页面内切换“同步包”与“局域网直传”）。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var tab by remember { mutableStateOf(0) }
     var counts by remember { mutableStateOf(DbCounts(0, 0, 0)) }
     var dbSize by remember { mutableStateOf(0L) }
+
+    LaunchedEffect(version) {
+        val result = withContext(Dispatchers.IO) {
+            repo.counts() to File(repo.databaseFile()).length()
+        }
+        counts = result.first; dbSize = result.second
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = {
+            Column {
+                Text("数据同步", fontWeight = FontWeight.Bold)
+                Text("同步包 · 局域网直传 · 同一 Wi-Fi 秒级对齐", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        })
+    }) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatCard("网点", counts.offices.toString(), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                StatCard("跑戳", counts.postmarks.toString(), MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
+                StatCard("戳图", counts.images.toString(), MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
+            }
+            Text("数据库 ${"%.0f".format(dbSize / 1024.0 / 1024.0)} MB · 私有数据仅保存在本机",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = tab == 0, onClick = { tab = 0 }, label = { Text("同步包") })
+                FilterChip(selected = tab == 1, onClick = { tab = 1 }, label = { Text("局域网直传") })
+            }
+            if (tab == 0) {
+                PackagePane(sync, context, onChanged = {
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) { repo.counts() to File(repo.databaseFile()).length() }
+                        counts = result.first; dbSize = result.second
+                        onChanged()
+                    }
+                })
+            } else {
+                LanPane(repo, onChanged)
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun PackagePane(sync: SyncManager, context: Context, onChanged: () -> Unit) {
+    val scope = rememberCoroutineScope()
     var compress by remember { mutableStateOf(false) }
+    var incremental by remember { mutableStateOf(false) }
+    var since by remember { mutableStateOf("") }
     var backup by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var stage by remember { mutableStateOf("") }
@@ -65,17 +132,6 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
     var preview by remember { mutableStateOf<MergeReport?>(null) }
     var importResult by remember { mutableStateOf<MergeReport?>(null) }
     var error by remember { mutableStateOf("") }
-    var showLan by remember { mutableStateOf(false) }
-
-    LaunchedEffect(version) {
-        val result = withContext(Dispatchers.IO) {
-            val counts = repo.counts()
-            val size = File(repo.databaseFile()).length()
-            counts to size
-        }
-        counts = result.first
-        dbSize = result.second
-    }
 
     fun copyToCache(uri: Uri, name: String): File {
         val file = File(context.cacheDir, name)
@@ -90,9 +146,10 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
         busy = true; error = ""; exportResult = null; stage = "正在准备导出…"; progress = 0f
         scope.launch {
             try {
-                val file = withContext(Dispatchers.IO) {
+                val result = withContext(Dispatchers.IO) {
                     val out = File(context.cacheDir, "stampalbum_export.zip")
-                    val result = sync.export(out, compress) { s, i, n ->
+                    val sinceValue = if (incremental) since.trim().ifBlank { "1970-01-01T00:00:00.000Z" } else ""
+                    val exported = sync.export(out, compress, sinceValue) { s, i, n ->
                         scope.launch(Dispatchers.Main) {
                             stage = s; progress = if (n > 0) i.toFloat() / n else 0f
                         }
@@ -101,9 +158,9 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
                         out.inputStream().use { it.copyTo(os) }
                     }
                     out.delete()
-                    result
+                    exported
                 }
-                exportResult = file
+                exportResult = result
                 stage = "导出完成"
                 progress = 1f
             } catch (e: Exception) {
@@ -116,7 +173,7 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
 
     val openZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        busy = true; error = ""; preview = null; importResult = null; stage = "正在读取同步包…"
+        busy = true; error = ""; preview = null; importResult = null; stage = "正在校验并读取同步包…"
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -156,8 +213,6 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
                 pendingFile = null
                 stage = "导入完成"
                 progress = 1f
-                val result = withContext(Dispatchers.IO) { repo.counts() to File(repo.databaseFile()).length() }
-                counts = result.first; dbSize = result.second
                 onChanged()
             } catch (e: Exception) {
                 error = e.message ?: "导入失败"
@@ -167,110 +222,197 @@ fun SyncScreen(sync: SyncManager, repo: Repository, version: Int, onChanged: () 
         }
     }
 
-    Scaffold(topBar = {
-        TopAppBar(title = {
-            Column {
-                Text("数据同步", fontWeight = FontWeight.SemiBold)
-                Text("PC 与安卓通过 zip 快照对齐", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        })
-    }) { padding ->
-        Column(
-            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatCard("网点", counts.offices.toString(), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
-                StatCard("跑戳", counts.postmarks.toString(), MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
-                StatCard("戳图", counts.images.toString(), MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
-            }
-            Text("数据库 ${"%.0f".format(dbSize / 1024.0 / 1024.0)} MB · 私有数据仅保存在本机",
-                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("导出数据快照", fontWeight = FontWeight.SemiBold)
-                    Text("包含网点、跑戳记录和戳图，可在 PC 端导入；删除标记也会一起导出。",
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(Modifier.clickable { compress = !compress }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = compress, onCheckedChange = { compress = it })
-                        Text("压缩图片（最长边 1600px，质量 85）", fontSize = 13.sp)
-                    }
-                    Button(onClick = { createZip.launch("邮戳集邮册_同步.zip") }, enabled = !busy) {
-                        Text(if (busy) "处理中…" else "导出到文件")
-                    }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("导出同步包 v2", fontWeight = FontWeight.SemiBold)
+                Text("包含网点、跑戳记录、坐标、收藏与戳图；清单带 SHA-256 校验，兼容 PC v3。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(Modifier.clickable { compress = !compress }, verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = compress, onCheckedChange = { compress = it })
+                    Text("压缩图片（最长边 1600px，质量 85）", fontSize = 13.sp)
+                }
+                Row(Modifier.clickable { incremental = !incremental }, verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = incremental, onCheckedChange = { incremental = it })
+                    Text("仅导出增量（按更新时间起点）", fontSize = 13.sp)
+                }
+                if (incremental) {
+                    OutlinedTextField(since, { since = it }, label = { Text("起点时间（UTC，如 2026-12-01T00:00:00.000Z）") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
+                Button(onClick = { createZip.launch("邮戳集邮册_同步_v2.zip") }, enabled = !busy) {
+                    Text(if (busy) "处理中…" else "导出到文件")
                 }
             }
+        }
 
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("导入并对齐数据", fontWeight = FontWeight.SemiBold)
-                    Text("按 UID 与最后修改时间合并；先预览，再应用。",
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedButton(onClick = { openZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
-                        enabled = !busy) { Text("选择同步包") }
-                    preview?.let { report ->
-                        Text("来源：${report.deviceName} · ${report.exportedAt}")
-                        Text("包内：网点 ${report.packCounts.offices} / 跑戳 ${report.packCounts.postmarks} / 图片 ${report.packCounts.images}",
-                            fontSize = 12.sp)
-                        Text("预计：网点 +${report.offices.added} ~${report.offices.updated} -${report.offices.deleted} · " +
-                            "跑戳 +${report.postmarks.added} ~${report.postmarks.updated} · " +
-                            "图片 +${report.images.added} ~${report.images.updated}",
-                            fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
-                        Row(Modifier.clickable { backup = !backup }, verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = backup, onCheckedChange = { backup = it })
-                            Text("导入前自动备份数据库", fontSize = 13.sp)
-                        }
-                        Button(onClick = { applyImport() }, enabled = !busy) { Text("应用导入") }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("导入并对齐数据", fontWeight = FontWeight.SemiBold)
+                Text("校验成员白名单与 SHA-256；按 UID 与最后修改时间合并，同毫秒按设备 ID 确定性裁决；先预览，再应用。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedButton(onClick = { openZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                    enabled = !busy) { Text("选择同步包") }
+                preview?.let { report ->
+                    Text("来源：${report.deviceName} · ${report.exportedAt}")
+                    if (report.incrementalSince.isNotBlank()) Text("增量包：起点 ${report.incrementalSince}", fontSize = 11.sp)
+                    Text("包内：网点 ${report.packCounts.offices} / 跑戳 ${report.packCounts.postmarks} / 图片 ${report.packCounts.images}",
+                        fontSize = 12.sp)
+                    Text("预计：网点 +${report.offices.added} ~${report.offices.updated} -${report.offices.deleted} · " +
+                        "跑戳 +${report.postmarks.added} ~${report.postmarks.updated} · " +
+                        "图片 +${report.images.added} ~${report.images.updated}",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                    if (report.conflicts > 0) Text("同时间戳冲突：${report.conflicts}（已按设备 ID 裁决）", fontSize = 11.sp)
+                    Row(Modifier.clickable { backup = !backup }, verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = backup, onCheckedChange = { backup = it })
+                        Text("导入前自动备份数据库", fontSize = 13.sp)
                     }
-                    importResult?.let { report ->
-                        Text("已导入：网点 +${report.offices.added} ~${report.offices.updated} -${report.offices.deleted} · " +
-                            "跑戳 +${report.postmarks.added} ~${report.postmarks.updated} · 图片 +${report.images.added}",
-                            fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
-                        if (report.backup.isNotBlank()) {
-                            Text("备份：${report.backup}", fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                    Button(onClick = { applyImport() }, enabled = !busy) { Text("应用导入") }
+                }
+                importResult?.let { report ->
+                    Text("已导入：网点 +${report.offices.added} ~${report.offices.updated} -${report.offices.deleted} · " +
+                        "跑戳 +${report.postmarks.added} ~${report.postmarks.updated} · 图片 +${report.images.added} ~${report.images.updated}",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+                    if (report.backup.isNotBlank()) {
+                        Text("备份：${report.backup}", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
+        }
 
-            if (busy || stage.isNotBlank()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (busy && progress <= 0f) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                    Text(stage, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+        if (busy || stage.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (busy && progress <= 0f) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                Text(stage, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-            exportResult?.let {
-                Text("导出完成：${"%.1f".format(it.size / 1024.0 / 1024.0)} MB（${it.imageMode}）",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
-            }
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("局域网互传", fontWeight = FontWeight.SemiBold)
-                    Text("电脑与手机在同一 Wi-Fi 时，直接对比文字字段，逐项选择覆盖方向；不需要先导出文件。",
-                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { showLan = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                        Text("连接电脑，逐项互传")
-                    }
-                }
-            }
-
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("说明", fontWeight = FontWeight.SemiBold)
-                    Text("· 数据库 Post.db 是私有数据，不会进入 Git，也不会上传。", fontSize = 12.sp)
-                    Text("· 两台设备都修改同一网点时，以最后修改时间为准。", fontSize = 12.sp)
-                    Text("· 删除使用软删除标记，可跨设备传播；重复导入不会重复插入。", fontSize = 12.sp)
-                }
-            }
-            Spacer(Modifier.height(12.dp))
+        }
+        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+        exportResult?.let {
+            Text("导出完成：${"%.1f".format(it.size / 1024.0 / 1024.0)} MB（${it.imageMode}，网点 ${it.counts.offices} / 跑戳 ${it.counts.postmarks} / 图片 ${it.counts.imageFiles}）",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
         }
     }
-    if (showLan) {
-        LanSyncDialog(repo = repo, onDismiss = { showLan = false }, onChanged = onChanged)
+}
+
+@Composable
+private fun LanPane(repo: Repository, onChanged: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("stampalbum", Context.MODE_PRIVATE) }
+    var ip by remember { mutableStateOf(prefs.getString("lan_ip", "") ?: "") }
+    var pin by remember { mutableStateOf("") }
+    var peers by remember { mutableStateOf<List<LanPeer>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var stage by remember { mutableStateOf("未连接") }
+    var error by remember { mutableStateOf("") }
+    var report by remember { mutableStateOf<LanSyncReport?>(null) }
+
+    fun discover() {
+        if (busy) return
+        busy = true; error = ""
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { LanClient.discover() }
+            peers = found
+            busy = false
+            if (found.isNotEmpty() && ip.isBlank()) ip = found.first().ip
+            if (found.isEmpty()) error = "未自动发现电脑：请确认同一 Wi-Fi，并手动输入电脑端“局域网直传”页显示的 IP（默认端口 8765）"
+        }
+    }
+
+    fun syncNow() {
+        var host = ip.trim().removePrefix("http://").substringBefore("/")
+        var port = 8765
+        if (host.contains(":") && host.count { it == ':' } == 1) {
+            port = host.substringAfter(":").toIntOrNull() ?: 8765
+            host = host.substringBefore(":")
+        }
+        if (host.isBlank()) { error = "请输入电脑 IP"; return }
+        if (pin.length != 6) { error = "请输入电脑上显示的 6 位配对码"; return }
+        busy = true; error = ""; report = null; stage = "正在连接电脑…"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    LanClient.syncAll(context.applicationContext, repo, host, port, pin) { s ->
+                        scope.launch(Dispatchers.Main) { stage = s }
+                    }
+                }
+                report = result
+                stage = result.message
+                prefs.edit().putString("lan_ip", host).apply()
+                onChanged()
+            } catch (e: Exception) {
+                error = e.message ?: "同步失败"
+                stage = "同步失败"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("局域网直传 v2", fontWeight = FontWeight.SemiBold)
+                Text("电脑打开「数据同步 → 局域网直传」并启动服务，手机与电脑连接同一 Wi-Fi 后输入 6 位配对码，一键智能双向合并（含戳图）。",
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(ip, { ip = it }, label = { Text("电脑 IP（可带端口，如 192.168.1.20:8765）") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(pin, { pin = it.filter { ch -> ch.isDigit() }.take(6) },
+                    label = { Text("配对码（电脑上显示）") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { discover() }, enabled = !busy) {
+                        if (busy && stage == "未连接") CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
+                        else Text("自动发现")
+                    }
+                    Button(onClick = { syncNow() }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                        if (busy) CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
+                        else Text("一键同步")
+                    }
+                }
+                if (stage.isNotBlank() && stage != "未连接") {
+                    Text(stage, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                }
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+            }
+        }
+        if (peers.isNotEmpty()) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("发现附近的电脑", fontWeight = FontWeight.SemiBold)
+                    peers.forEach { peer ->
+                        Row(Modifier.fillMaxWidth().clickable { ip = "${peer.ip}:${peer.port}" }
+                            .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(peer.name, fontWeight = FontWeight.Medium)
+                                Text("${peer.ip}:${peer.port}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text("使用", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+        report?.let { r ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("同步完成", fontWeight = FontWeight.SemiBold)
+                    Text("与 ${r.remoteName} 对齐：拉取 ${r.pulled} 条 · 推送 ${r.pushed} 条", fontSize = 12.sp)
+                    Text("戳图：下载 ${r.imagesDown} 张 · 上传 ${r.imagesUp} 张 · 同毫秒冲突 ${r.conflicts}", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("安全与合并规则", fontWeight = FontWeight.SemiBold)
+                Text("· 6 位随机配对码；连续 5 次错误锁定来源 60 秒；令牌 12 小时有效且可被电脑端轮换作废。", fontSize = 12.sp)
+                Text("· 写操作使用 HMAC-SHA256 签名；戳图传输双向校验 SHA-256。", fontSize = 12.sp)
+                Text("· 合并：修改时间新者胜；同毫秒按设备 ID 字典序确定性裁决；删除以墓碑传播。", fontSize = 12.sp)
+                Text("· 手机端不开放服务端口，仅作为客户端连接电脑，攻击面更小。", fontSize = 12.sp)
+            }
+        }
     }
 }

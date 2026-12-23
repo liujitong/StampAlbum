@@ -11,7 +11,7 @@ import java.io.FileOutputStream
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.UUID
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -29,18 +29,25 @@ data class MergeReport(
     val images: MergeCounts,
     var conflicts: Int = 0,
     val backup: String = "",
+    val incrementalSince: String = "",
 )
 
 /**
- * 与 PC 端完全一致的同步包格式：
- * manifest.json / data/offices.jsonl / data/postmarks.jsonl / data/images.jsonl / images/<uid>.<ext>
+ * 同步包 v2（与 PC 端 sync.py 完全互通）：
+ * manifest.json（含 device_id 与逐文件 SHA-256 校验）+ data 目录的 jsonl 文件 + images/<uid>.<ext>（ZIP_STORED）。
+ * 合并规则：按 UID 匹配；UpdatedAt 新者胜；同毫秒冲突按 device_id 字典序确定性裁决（两端收敛到同一结果）。
+ * 导入前校验成员白名单、大小与校验和，任何异常整体回滚。
  */
 class SyncManager(private val helper: StampDb, private val repo: Repository) {
 
     companion object {
         private const val FORMAT = "stamp-album-sync"
-        private const val VERSION = 1
-        private const val MAX_TS = "9999-12-31T23:59:59.999Z"
+        private const val VERSION = 2
+        private const val MAX_MEMBERS = 5000
+        private const val MAX_IMAGE_BYTES = 80L * 1024 * 1024
+        private const val MAX_TOTAL_BYTES = 1500L * 1024 * 1024
+        private val IMAGE_NAME = Regex("^images/[A-Za-z0-9_-]{1,80}\\.(png|jpg|jpeg|webp|gif)$")
+        private val ALLOWED = setOf("manifest.json", "data/offices.jsonl", "data/postmarks.jsonl", "data/images.jsonl")
     }
 
     private val db get() = helper.writableDatabase
@@ -77,12 +84,33 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         }
     }
 
-    fun export(file: File, compressImages: Boolean, progress: (String, Int, Int) -> Unit): ExportResult {
+    private fun writeStored(zos: ZipOutputStream, name: String, data: ByteArray) {
+        val entry = ZipEntry(name)
+        entry.method = ZipEntry.STORED
+        entry.size = data.size.toLong()
+        entry.compressedSize = data.size.toLong()
+        val crc = CRC32(); crc.update(data)
+        entry.crc = crc.value
+        zos.putNextEntry(entry)
+        zos.write(data)
+        zos.closeEntry()
+    }
+
+    private fun sha256(bytes: ByteArray): String = StampDb.sha256(bytes)
+
+    fun export(
+        file: File, compressImages: Boolean,
+        incrementalSince: String = "",
+        progress: (String, Int, Int) -> Unit,
+    ): ExportResult {
+        val since = incrementalSince.trim()
         val offices = mutableListOf<JSONObject>()
         val postmarks = mutableListOf<JSONObject>()
         val images = mutableListOf<JSONObject>()
-        var imageBytes = 0L
-        db.rawQuery("SELECT * FROM PostOfficeInformation ORDER BY ID", null).use { c ->
+        val imageFiles = mutableListOf<Triple<String, ByteArray, JSONObject>>()
+        val officeWhere = if (since.isNotEmpty()) "WHERE COALESCE(UpdatedAt, Update_time) > ?" else ""
+        val officeArgs = if (since.isNotEmpty()) arrayOf(since) else null
+        db.rawQuery("SELECT * FROM PostOfficeInformation $officeWhere ORDER BY ID", officeArgs).use { c ->
             while (c.moveToNext()) {
                 offices.add(JSONObject().apply {
                     put("uid", c.text("UID")); put("province", c.text("Province"))
@@ -93,10 +121,15 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     put("site_suffix", c.text("SiteSuffix")); put("update_time", c.text("Update_time"))
                     put("updated_at", c.text("UpdatedAt") ?: ts(c.text("Update_time")))
                     put("deleted_at", c.text("DeletedAt"))
+                    put("latitude", c.getDoubleOrNull("Latitude"))
+                    put("longitude", c.getDoubleOrNull("Longitude"))
+                    put("geo_precision", c.text("GeoPrecision"))
+                    put("favorite", c.getIntOr("Favorite", 0))
                 })
             }
         }
-        db.rawQuery("SELECT * FROM Postmark ORDER BY PostOfficeID", null).use { c ->
+        val pmWhere = if (since.isNotEmpty()) "WHERE COALESCE(UpdatedAt, Update_time) > ?" else ""
+        db.rawQuery("SELECT * FROM Postmark $pmWhere ORDER BY PostOfficeID", if (since.isNotEmpty()) arrayOf(since) else null).use { c ->
             while (c.moveToNext()) {
                 val officeUid = c.text("PostOfficeUID") ?: continue
                 postmarks.add(JSONObject().apply {
@@ -112,7 +145,9 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
             }
         }
         val imageRows = mutableListOf<ImageRow>()
-        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt FROM Image ORDER BY ID", null).use { c ->
+        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt FROM Image " +
+            (if (since.isNotEmpty()) "WHERE COALESCE(UpdatedAt,'') > ? " else "") + "ORDER BY ID",
+            if (since.isNotEmpty()) arrayOf(since) else null).use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val deleted = c.text("DeletedAt")
@@ -126,65 +161,67 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 ))
             }
         }
-        imageBytes = imageRows.sumOf { (it.bytes?.size ?: 0).toLong() }
+        val totalImageBytes = imageRows.sumOf { (it.bytes?.size ?: 0).toLong() }
+        var doneBytes = 0L
+        imageRows.forEachIndexed { index, row ->
+            val entry = JSONObject().apply {
+                put("uid", row.uid); put("office_uid", row.officeUid)
+                put("sha256", row.sha); put("size", 0); put("ext", "")
+                put("updated_at", row.updatedAt); put("deleted_at", row.deletedAt)
+                put("file", JSONObject.NULL)
+            }
+            if (row.bytes != null && row.deletedAt == null) {
+                val (data, ext) = if (compressImages) compress(row.bytes) else row.bytes to extOf(row.bytes)
+                val name = "images/${row.uid}.$ext"
+                entry.put("sha256", sha256(data)); entry.put("size", data.size)
+                entry.put("ext", ext); entry.put("file", name)
+                imageFiles.add(Triple(name, data, entry))
+                doneBytes += row.bytes.size
+                if (index % 5 == 0 || index == imageRows.lastIndex) {
+                    progress("正在导出戳图", doneBytes.toInt(), maxOf(totalImageBytes, 1L).toInt())
+                }
+            }
+            images.add(entry)
+        }
+
+        val officesBlob = offices.joinToString("") { it.toString() + "\n" }.toByteArray(Charsets.UTF_8)
+        val postmarksBlob = postmarks.joinToString("") { it.toString() + "\n" }.toByteArray(Charsets.UTF_8)
+        val imagesBlob = images.joinToString("") { it.toString() + "\n" }.toByteArray(Charsets.UTF_8)
 
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.parentFile?.mkdirs()
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "2.0.1")
+                put("app_version", "3.0.0")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")
+                put("incremental_since", if (since.isEmpty()) JSONObject.NULL else since)
                 put("counts", JSONObject().apply {
                     put("offices", offices.size); put("postmarks", postmarks.size)
-                    put("images", imageRows.size); put("image_files", imageRows.count { it.bytes != null && it.deletedAt == null })
+                    put("images", imageRows.size); put("image_files", imageFiles.size)
+                })
+                put("checksums", JSONObject().apply {
+                    put("data/offices.jsonl", JSONObject().put("sha256", sha256(officesBlob)).put("size", officesBlob.size))
+                    put("data/postmarks.jsonl", JSONObject().put("sha256", sha256(postmarksBlob)).put("size", postmarksBlob.size))
+                    put("data/images.jsonl", JSONObject().put("sha256", sha256(imagesBlob)).put("size", imagesBlob.size))
                 })
             }
             zos.putNextEntry(ZipEntry("manifest.json"))
             zos.write(manifest.toString(2).toByteArray(Charsets.UTF_8))
             zos.closeEntry()
 
-            zos.putNextEntry(ZipEntry("data/offices.jsonl"))
-            offices.forEach { zos.write((it.toString() + "\n").toByteArray(Charsets.UTF_8)) }
-            zos.closeEntry()
-
-            zos.putNextEntry(ZipEntry("data/postmarks.jsonl"))
-            postmarks.forEach { zos.write((it.toString() + "\n").toByteArray(Charsets.UTF_8)) }
-            zos.closeEntry()
-
-            var done = 0L
-            imageRows.forEachIndexed { index, row ->
-                var entry = JSONObject().apply {
-                    put("uid", row.uid); put("office_uid", row.officeUid)
-                    put("sha256", row.sha); put("size", 0); put("ext", "")
-                    put("updated_at", row.updatedAt); put("deleted_at", row.deletedAt)
-                    put("file", JSONObject.NULL)
-                }
-                if (row.bytes != null && row.deletedAt == null) {
-                    val (data, ext) = if (compressImages) compress(row.bytes) else row.bytes to extOf(row.bytes)
-                    val name = "images/${row.uid}.$ext"
-                    zos.putNextEntry(ZipEntry(name))
-                    zos.write(data)
-                    zos.closeEntry()
-                    entry.put("sha256", StampDb.sha256(data)); entry.put("size", data.size)
-                    entry.put("ext", ext); entry.put("file", name)
-                    done += row.bytes.size
-                    if (index % 5 == 0 || index == imageRows.lastIndex) {
-                        progress("正在导出戳图", done.toInt(), maxOf(imageBytes, 1).toInt())
-                    }
-                }
-                images.add(entry)
-            }
-            zos.putNextEntry(ZipEntry("data/images.jsonl"))
-            images.forEach { zos.write((it.toString() + "\n").toByteArray(Charsets.UTF_8)) }
-            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("data/offices.jsonl")); zos.write(officesBlob); zos.closeEntry()
+            zos.putNextEntry(ZipEntry("data/postmarks.jsonl")); zos.write(postmarksBlob); zos.closeEntry()
+            imageFiles.forEach { (name, data, _) -> writeStored(zos, name, data) }
+            zos.putNextEntry(ZipEntry("data/images.jsonl")); zos.write(imagesBlob); zos.closeEntry()
         }
         if (file.exists()) file.delete()
-        tmp.renameTo(file)
-        return ExportResult(file, file.length(), SyncCounts(offices.size, postmarks.size, imageRows.size,
-            imageRows.count { it.bytes != null && it.deletedAt == null }),
+        if (!tmp.renameTo(file)) {
+            tmp.copyTo(file, overwrite = true); tmp.delete()
+        }
+        return ExportResult(file, file.length(), SyncCounts(offices.size, postmarks.size, imageRows.size, imageFiles.size),
             if (compressImages) "compressed" else "original")
     }
 
@@ -194,12 +231,43 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
     )
 
     fun merge(file: File, backupDir: File?, apply: Boolean, progress: (String, Int, Int) -> Unit): MergeReport {
-        val zip = ZipFile(file)
+        val zip = try { ZipFile(file) } catch (e: Exception) { throw IllegalArgumentException("无法打开同步包：${e.message}") }
         try {
-            val manifest = zip.getInputStream(zip.getEntry("manifest.json")).bufferedReader(Charsets.UTF_8).use { it.readText() }
-                .let { JSONObject(it) }
+            val manifestEntry = zip.getEntry("manifest.json") ?: throw IllegalArgumentException("同步包缺少清单文件")
+            val manifestText = zip.getInputStream(manifestEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val manifest = try { JSONObject(manifestText) } catch (e: Exception) { throw IllegalArgumentException("同步包清单损坏") }
             if (manifest.optString("format") != FORMAT) throw IllegalArgumentException("不是“邮戳集邮册”同步包")
-            if (manifest.optInt("version", 0) > VERSION) throw IllegalArgumentException("同步包版本高于当前应用")
+            val version = manifest.optInt("version", 0)
+            if (version > VERSION) throw IllegalArgumentException("同步包版本高于当前应用，请先升级")
+            if (version < 1) throw IllegalArgumentException("同步包版本无效")
+
+            // 1) 成员白名单、体积与路径安全校验（Zip Slip / 压缩炸弹 / 可疑扩展名）
+            val infos = zip.entries().toList()
+            if (infos.size > MAX_MEMBERS) throw IllegalArgumentException("同步包文件数量异常，已拒绝导入")
+            var total = 0L
+            val names = mutableSetOf<String>()
+            for (info in infos) {
+                val name = info.name
+                when {
+                    name in ALLOWED -> {}
+                    IMAGE_NAME.matches(name) -> if (info.size > MAX_IMAGE_BYTES) throw IllegalArgumentException("图片过大：$name")
+                    else -> throw IllegalArgumentException("同步包包含不允许的文件：$name")
+                }
+                if (!names.add(name)) throw IllegalArgumentException("同步包包含重复条目：$name")
+                total += maxOf(0L, info.size)
+                if (total > MAX_TOTAL_BYTES) throw IllegalArgumentException("同步包解压体积过大，已拒绝导入")
+            }
+            // 2) 清单校验和（v2 起）
+            val checksums = manifest.optJSONObject("checksums")
+            for (name in listOf("data/offices.jsonl", "data/postmarks.jsonl", "data/images.jsonl")) {
+                val entry = zip.getEntry(name) ?: continue
+                val raw = zip.getInputStream(entry).use { it.readBytes() }
+                if (raw.size > 300L * 1024 * 1024) throw IllegalArgumentException("同步包数据文件过大")
+                val expected = checksums?.optJSONObject(name)?.optString("sha256") ?: ""
+                if (expected.isNotBlank() && sha256(raw) != expected) {
+                    throw IllegalArgumentException("同步包校验失败：$name 内容与清单不一致")
+                }
+            }
             val packCountsJson = manifest.optJSONObject("counts") ?: JSONObject()
             val packCounts = SyncCounts(
                 packCountsJson.optInt("offices"), packCountsJson.optInt("postmarks"),
@@ -218,16 +286,21 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 db.execSQL("VACUUM INTO '${target.absolutePath.replace("'", "''")}'")
                 backupPath = target.absolutePath
             }
+            val remoteDevice = manifest.optString("device_id")
+            val localDevice = helper.deviceId()
 
             val report = MergeReport(
                 manifest.optString("exported_at"), manifest.optString("device_name"),
                 manifest.optString("image_mode"), packCounts, MergeCounts(), MergeCounts(), MergeCounts(),
                 backup = backupPath,
+                incrementalSince = manifest.optString("incremental_since").takeIf { !manifest.isNull("incremental_since") } ?: "",
             )
+
             db.beginTransaction()
             try {
                 val localOffices = mutableMapOf<String, CursorData>()
-                db.rawQuery("SELECT ID, UID, Province, City, County, Sitename, ZipCode, Jinrong, Address, Phone, Time, SiteSuffix, Update_time, UpdatedAt, DeletedAt FROM PostOfficeInformation", null).use { c ->
+                db.rawQuery("SELECT ID, UID, Province, City, County, Sitename, ZipCode, Jinrong, Address, Phone, Time, SiteSuffix, " +
+                    "Update_time, UpdatedAt, DeletedAt, Latitude, Longitude, GeoPrecision, GeocodedAt, Favorite FROM PostOfficeInformation", null).use { c ->
                     while (c.moveToNext()) {
                         val uid = c.getString(1) ?: continue
                         localOffices[uid] = CursorData(
@@ -236,6 +309,8 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                             jinrong = c.getString(7), address = c.getString(8), phone = c.getString(9),
                             time = c.getString(10), suffix = c.getString(11), updateTime = c.getString(12),
                             updatedAt = c.getString(13), deletedAt = c.getString(14),
+                            latitude = c.getDoubleOrNull("Latitude"), longitude = c.getDoubleOrNull("Longitude"),
+                            precision = c.getString(17), favorite = c.getIntOr("Favorite", 0),
                         )
                     }
                 }
@@ -256,35 +331,29 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     val local = localOffices[uid]
                     if (local != null) {
                         val localTs = ts(local.updatedAt)
-                        if (incomingTs > localTs) {
+                        val incoming = OfficeValues.from(item)
+                        val differs = incoming.differs(local)
+                        var wins = incomingTs > localTs
+                        if (incomingTs == localTs && differs) {
+                            report.conflicts++
+                            if (remoteDevice.isNotBlank() && localDevice.isNotBlank() && remoteDevice > localDevice) wins = true
+                        }
+                        if (wins && (incomingTs > localTs || differs)) {
                             val deleted = item.text("deleted_at")
-                            val values = ContentValues().apply {
-                                put("Province", item.text("province")); put("City", item.text("city"))
-                                put("County", item.text("county")); put("Sitename", item.text("sitename"))
-                                put("ZipCode", item.text("zipcode")); put("Jinrong", item.text("jinrong"))
-                                put("Address", item.text("address")); put("Phone", item.text("phone"))
-                                put("Time", item.text("time")); put("SiteSuffix", item.text("site_suffix"))
-                                put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
-                                put("UpdatedAt", incomingTs); put("DeletedAt", deleted)
-                            }
+                            val values = incoming.toContentValues(today = LocalDate.now().toString())
+                            values.put("UpdatedAt", incomingTs)
+                            if (!deleted.isNullOrBlank()) values.put("DeletedAt", deleted) else values.putNull("DeletedAt")
                             db.update("PostOfficeInformation", values, "ID=?", arrayOf(local.id.toString()))
                             if (!deleted.isNullOrBlank() && local.deletedAt == null) report.offices.deleted++
                             else report.offices.updated++
                         } else {
                             report.offices.skipped++
-                            if (incomingTs == localTs) report.conflicts++
                         }
                     } else {
                         if (!item.text("deleted_at").isNullOrBlank()) { report.offices.skipped++; return@forEach }
-                        val values = ContentValues().apply {
-                            put("Province", item.text("province")); put("City", item.text("city"))
-                            put("County", item.text("county")); put("Sitename", item.text("sitename"))
-                            put("ZipCode", item.text("zipcode")); put("Jinrong", item.text("jinrong"))
-                            put("Address", item.text("address")); put("Phone", item.text("phone"))
-                            put("Time", item.text("time")); put("SiteSuffix", item.text("site_suffix"))
-                            put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
-                            put("UID", uid); put("UpdatedAt", incomingTs)
-                        }
+                        val incoming = OfficeValues.from(item)
+                        val values = incoming.toContentValues(today = LocalDate.now().toString())
+                        values.put("UID", uid); values.put("UpdatedAt", incomingTs)
                         officeMap[uid] = db.insert("PostOfficeInformation", null, values)
                         report.offices.added++
                     }
@@ -310,7 +379,15 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     val local = (uid?.let { localPm[it] }) ?: pmByOffice[officeId]
                     val incomingTs = ts(item.text("updated_at"))
                     if (local != null) {
-                        if (incomingTs > ts(local.updatedAt)) {
+                        val localTs = ts(local.updatedAt)
+                        val differ = local.statusRi != item.optInt("status_ri") || local.statusJing != item.optInt("status_jing") ||
+                            (local.note ?: "") != (item.text("note") ?: "") || (local.jingInfo ?: "") != (item.text("jing_information") ?: "")
+                        var wins = incomingTs > localTs
+                        if (incomingTs == localTs && differ) {
+                            report.conflicts++
+                            if (remoteDevice.isNotBlank() && localDevice.isNotBlank() && remoteDevice > localDevice) wins = true
+                        }
+                        if (wins && (incomingTs > localTs || differ)) {
                             val values = ContentValues().apply {
                                 put("Status_ri", item.optInt("status_ri")); put("Note", item.text("note"))
                                 put("Status_jing", item.optInt("status_jing"))
@@ -331,9 +408,9 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                             put("Note", item.text("note")); put("Status_jing", item.optInt("status_jing"))
                             put("JingInformation", item.text("jing_information"))
                             put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
-                            put("UID", uid); put("PostOfficeUID", item.text("office_uid")); put("UpdatedAt", incomingTs)
+                            put("UID", uid ?: StampDb.uuid()); put("PostOfficeUID", item.text("office_uid")); put("UpdatedAt", incomingTs)
                         }
-                        db.insertWithOnConflict("Postmark", null, values, SQLiteDatabaseCompat.CONFLICT_REPLACE)
+                        db.insertWithOnConflict("Postmark", null, values, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
                         report.postmarks.added++
                     }
                 }
@@ -352,6 +429,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     val local = localImages[uid]
                     val incomingTs = ts(item.text("updated_at"))
                     val fileName = item.text("file")
+                    val expectedSha = item.text("sha256") ?: ""
                     if (local != null) {
                         if (incomingTs > ts(local.updatedAt)) {
                             if (!item.text("deleted_at").isNullOrBlank()) {
@@ -359,26 +437,26 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                                     arrayOf(item.text("deleted_at"), incomingTs, local.id))
                                 report.images.deleted++
                             } else if (fileName != null) {
-                                val entry = zip.getEntry(fileName)
-                                val bytes = if (entry != null) zip.getInputStream(entry).use { it.readBytes() } else null
+                                val bytes = readImage(zip, fileName, expectedSha)
                                 if (bytes != null) {
                                     val values = ContentValues().apply {
-                                        put("img", bytes); put("SHA256", StampDb.sha256(bytes))
+                                        put("img", bytes); put("SHA256", sha256(bytes))
                                         put("UpdatedAt", incomingTs); putNull("DeletedAt")
                                         put("PostOfficeID", officeId); put("PostOfficeUID", item.text("office_uid"))
                                     }
                                     db.update("Image", values, "ID=?", arrayOf(local.id.toString()))
                                     report.images.updated++
-                                } else report.images.skipped++
+                                } else { report.images.skipped++; report.conflicts++ }
                             } else report.images.skipped++
                         } else report.images.skipped++
                     } else {
                         if (!item.text("deleted_at").isNullOrBlank() || fileName == null) { report.images.skipped++; return@forEachIndexed }
-                        val entry = zip.getEntry(fileName) ?: run { report.images.skipped++; return@forEachIndexed }
-                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                        val bytes = readImage(zip, fileName, expectedSha) ?: run {
+                            report.images.skipped++; report.conflicts++; return@forEachIndexed
+                        }
                         val values = ContentValues().apply {
                             put("PostOfficeID", officeId); put("img", bytes); put("UID", uid)
-                            put("PostOfficeUID", item.text("office_uid")); put("SHA256", StampDb.sha256(bytes))
+                            put("PostOfficeUID", item.text("office_uid")); put("SHA256", sha256(bytes))
                             put("UpdatedAt", incomingTs)
                         }
                         db.insert("Image", null, values)
@@ -388,14 +466,21 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 if (apply) db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
-                if (!apply) {
-                    // dry-run 通过 rollback 完成，计数仅用于预览
-                }
             }
             return report
         } finally {
             zip.close()
         }
+    }
+
+    private fun readImage(zip: ZipFile, fileName: String, expectedSha: String): ByteArray? {
+        if (!IMAGE_NAME.matches(fileName)) return null
+        val entry = zip.getEntry(fileName) ?: return null
+        if (entry.size > MAX_IMAGE_BYTES) return null
+        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+        if (bytes.size > MAX_IMAGE_BYTES) return null
+        if (expectedSha.isNotBlank() && sha256(bytes) != expectedSha) return null
+        return bytes
     }
 
     private fun readJsonl(zip: ZipFile, name: String): List<JSONObject> {
@@ -407,11 +492,48 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         return list
     }
 
+    private data class OfficeValues(
+        val province: String?, val city: String?, val county: String?, val sitename: String?,
+        val zipcode: String?, val jinrong: String?, val address: String?, val phone: String?,
+        val time: String?, val suffix: String?, val updateTime: String?,
+        val latitude: Double?, val longitude: Double?, val precision: String?, val favorite: Int,
+    ) {
+        fun toContentValues(today: String): ContentValues = ContentValues().apply {
+            put("Province", province); put("City", city); put("County", county); put("Sitename", sitename)
+            put("ZipCode", zipcode); put("Jinrong", jinrong); put("Address", address); put("Phone", phone)
+            put("Time", time); put("SiteSuffix", suffix); put("Update_time", updateTime ?: today)
+            if (latitude == null) putNull("Latitude") else put("Latitude", latitude)
+            if (longitude == null) putNull("Longitude") else put("Longitude", longitude)
+            if (precision == null) putNull("GeoPrecision") else put("GeoPrecision", precision)
+            put("Favorite", favorite)
+        }
+
+        fun differs(c: CursorData): Boolean =
+            (province ?: "") != (c.province ?: "") || (city ?: "") != (c.city ?: "") ||
+                (county ?: "") != (c.county ?: "") || (sitename ?: "") != (c.sitename ?: "") ||
+                (zipcode ?: "") != (c.zipcode ?: "") || (jinrong ?: "") != (c.jinrong ?: "") ||
+                (address ?: "") != (c.address ?: "") || (phone ?: "") != (c.phone ?: "") ||
+                (time ?: "") != (c.time ?: "") || (suffix ?: "") != (c.suffix ?: "") ||
+                latitude != c.latitude || longitude != c.longitude || precision != c.precision || favorite != c.favorite
+
+        companion object {
+            fun from(item: JSONObject): OfficeValues = OfficeValues(
+                province = item.text("province"), city = item.text("city"), county = item.text("county"),
+                sitename = item.text("sitename"), zipcode = item.text("zipcode"), jinrong = item.text("jinrong"),
+                address = item.text("address"), phone = item.text("phone"), time = item.text("time"),
+                suffix = item.text("site_suffix"), updateTime = item.text("update_time"),
+                latitude = item.doubleOrNull("latitude"), longitude = item.doubleOrNull("longitude"),
+                precision = item.text("geo_precision"), favorite = item.optInt("favorite", 0),
+            )
+        }
+    }
+
     private data class CursorData(
         val id: Long, val uid: String, val province: String?, val city: String?, val county: String?,
         val sitename: String?, val zipcode: String?, val jinrong: String?, val address: String?,
         val phone: String?, val time: String?, val suffix: String?, val updateTime: String?,
         val updatedAt: String?, val deletedAt: String?,
+        val latitude: Double?, val longitude: Double?, val precision: String?, val favorite: Int,
     )
     private data class PmData(
         val officeId: Long, val uid: String?, val statusRi: Int, val statusJing: Int,
@@ -425,10 +547,24 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         return if (isNull(index)) null else getString(index)
     }
 
-    private fun JSONObject.text(key: String): String? =
-        if (!has(key) || isNull(key)) null else optString(key)
+    private fun Cursor.getDoubleOrNull(column: String): Double? {
+        val index = getColumnIndex(column)
+        if (index < 0 || isNull(index)) return null
+        val value = getDouble(index)
+        return if (value == 0.0) null else value
+    }
+
+    private fun Cursor.getIntOr(column: String, fallback: Int): Int {
+        val index = getColumnIndex(column)
+        return if (index < 0 || isNull(index)) fallback else getInt(index)
+    }
 }
 
-private object SQLiteDatabaseCompat {
-    const val CONFLICT_REPLACE = android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE
+private fun JSONObject.text(key: String): String? =
+    if (!has(key) || isNull(key)) null else optString(key)
+
+private fun JSONObject.doubleOrNull(key: String): Double? {
+    if (!has(key) || isNull(key)) return null
+    val value = optDouble(key, Double.NaN)
+    return if (value.isNaN()) null else value
 }

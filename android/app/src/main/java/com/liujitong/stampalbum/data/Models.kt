@@ -20,9 +20,20 @@ data class Office(
     val deletedAt: String?,
     val statusRi: Int = 0,
     val statusJing: Int = 0,
+    val note: String? = null,
+    val jingInfo: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val geoPrecision: String? = null,
+    val geocodedAt: String? = null,
+    val favorite: Boolean = false,
 ) {
     val region: String
         get() = listOfNotNull(province, city, county).filter { it.isNotBlank() }.joinToString(" ")
+
+    val isCompleted: Boolean get() = statusRi == 1 && (statusJing == 1 || statusJing == 2)
+    val isPartial: Boolean get() = !isCompleted && (statusRi == 1 || statusJing == 1)
+    val hasGeo: Boolean get() = latitude != null && longitude != null
 }
 
 data class Postmark(
@@ -90,3 +101,51 @@ data class PostmarkCounts(
 )
 
 data class DbCounts(val offices: Int, val postmarks: Int, val images: Int)
+
+data class ProvinceProgress(
+    val province: String,
+    val total: Int,
+    val completed: Int,
+    val partial: Int,
+    val rate: Double,
+)
+
+data class Achievement(
+    val key: String,
+    val title: String,
+    val description: String,
+    val unlocked: Boolean,
+    val icon: String,
+)
+
+data class LogEntry(
+    val id: Long,
+    val category: String,
+    val summary: String,
+    val createdAt: String,
+)
+
+data class DashboardData(
+    val counts: DbCounts,
+    val completion: CompletionData,
+    val postmark: PostmarkCounts,
+    val provinces: List<ProvinceProgress>,
+    val achievements: List<Achievement>,
+    val logs: List<LogEntry>,
+    val favorites: Int,
+    val located: Int,
+)
+
+data class GeoPoint(
+    val id: Long,
+    val uid: String,
+    val sitename: String,
+    val region: String,
+    val latitude: Double,
+    val longitude: Double,
+    val precision: String?,
+    val favorite: Boolean,
+    val completed: Boolean,
+)
+
+data class RegionArea(val name: String, val center: Pair<Double, Double>, val children: List<RegionArea> = emptyList())

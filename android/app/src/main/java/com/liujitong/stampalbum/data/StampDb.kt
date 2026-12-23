@@ -10,11 +10,11 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
-class StampDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, VERSION) {
+class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, VERSION) {
 
     companion object {
         const val DB_NAME = "Post.db"
-        const val VERSION = 2
+        const val VERSION = 3
         private val ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
             .withZone(ZoneOffset.UTC)
 
@@ -75,6 +75,16 @@ class StampDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, VERSI
             """.trimIndent()
         )
         db.execSQL("""CREATE TABLE IF NOT EXISTS "AppMeta" ("Key" TEXT NOT NULL PRIMARY KEY, "Value" TEXT)""")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS "SyncLog" (
+                "ID" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "Category" TEXT,
+                "Summary" TEXT,
+                "CreatedAt" TEXT
+            )
+            """.trimIndent()
+        )
         ensureColumns(db)
         ensureIndexes(db)
         seedMeta(db)
@@ -89,6 +99,10 @@ class StampDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, VERSI
     }
 
     private fun ensureColumns(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS "SyncLog" ("ID" INTEGER PRIMARY KEY AUTOINCREMENT,
+               "Category" TEXT, "Summary" TEXT, "CreatedAt" TEXT)"""
+        )
         fun columns(table: String): Set<String> {
             val result = mutableSetOf<String>()
             db.rawQuery("PRAGMA table_info(\"$table\")", null).use { c ->
@@ -102,6 +116,11 @@ class StampDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, VERSI
         add("PostOfficeInformation", "UID", "TEXT")
         add("PostOfficeInformation", "UpdatedAt", "TEXT")
         add("PostOfficeInformation", "DeletedAt", "TEXT")
+        add("PostOfficeInformation", "Latitude", "REAL")
+        add("PostOfficeInformation", "Longitude", "REAL")
+        add("PostOfficeInformation", "GeoPrecision", "TEXT")
+        add("PostOfficeInformation", "GeocodedAt", "TEXT")
+        add("PostOfficeInformation", "Favorite", "INTEGER NOT NULL DEFAULT 0")
         add("Postmark", "UID", "TEXT")
         add("Postmark", "PostOfficeUID", "TEXT")
         add("Postmark", "UpdatedAt", "TEXT")
@@ -125,6 +144,8 @@ class StampDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, VERSI
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_uid ON Postmark(UID)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_img_uid ON Image(UID)",
             "CREATE INDEX IF NOT EXISTS idx_img_office_sha ON Image(PostOfficeUID, SHA256)",
+            "CREATE INDEX IF NOT EXISTS idx_poi_favorite ON PostOfficeInformation(Favorite)",
+            "CREATE INDEX IF NOT EXISTS idx_log_created ON SyncLog(CreatedAt)",
         )
         statements.forEach {
             try {

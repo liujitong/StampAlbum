@@ -19,8 +19,8 @@ android {
         applicationId = "com.liujitong.stampalbum"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2
-        versionName = "2.0.1"
+        versionCode = 3
+        versionName = "3.0.0"
     }
 
     signingConfigs {
@@ -69,4 +69,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }
