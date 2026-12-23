@@ -1,297 +1,560 @@
-"""数据同步页：导出/导入 zip 快照，导入前预览与自动备份。"""
+"""统一「数据同步」页：同步包导入导出 + 局域网直传，共用设备信息与传输记录。"""
 from __future__ import annotations
 
-import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QScrollArea, QSpinBox,
+                               QStackedWidget, QVBoxLayout, QWidget)
+from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, IndeterminateProgressBar,
+                            LineEdit, PrimaryPushButton, PushButton, SegmentedWidget, SpinBox,
+                            StrongBodyLabel, SwitchButton, TransparentToolButton)
 
-from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, CheckBox, ProgressBar,
-    PrimaryPushButton, PushButton, StrongBodyLabel, SubtitleLabel,
-)
-
-from .. import repo
-from ..config import app_root
-from ..db import connect
-from ..sync import merge_zip, export_zip, read_manifest, SyncError
-from .dialogs import toast
-from .widgets import PageHeader, StatCard
+from .. import backup, lan, repo, sync
+from ..context import AppContext
+from ..db import get_meta, set_meta
+from . import theme, widgets
+from .dialogs import PairQrDialog, SyncPreviewDialog
+from .widgets import PageHeader, PillLabel, SurfaceCard, card_title, format_time
 
 
-class ExportWorker(QThread):
+class TaskThread(QThread):
     progress = Signal(str, int, int)
-    done = Signal(dict)
+    done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, db_path: str, zip_path: str, compress: bool, parent=None):
+    def __init__(self, fn, parent=None):
         super().__init__(parent)
-        self.db_path = db_path
-        self.zip_path = zip_path
-        self.compress = compress
+        self._fn = fn
 
     def run(self):
         try:
-            result = export_zip(self.db_path, self.zip_path, self.compress, self.progress.emit)
+            result = self._fn(lambda stage, cur, total: self.progress.emit(stage, cur, total))
             self.done.emit(result)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class ImportWorker(QThread):
-    progress = Signal(str, int, int)
-    done = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(self, db_path: str, zip_path: str, backup_dir: str, parent=None):
-        super().__init__(parent)
-        self.db_path = db_path
-        self.zip_path = zip_path
-        self.backup_dir = backup_dir
-
-    def run(self):
-        try:
-            self.progress.emit("正在备份数据库", 0, 1)
-            report = merge_zip(self.db_path, self.zip_path, self.backup_dir, True, self.progress.emit)
-            self.done.emit(report)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))
 
 
 class SyncPage(QWidget):
-    def __init__(self, db_path: str, parent=None):
+    def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
-        self.db_path = db_path
-        self.export_worker = None
-        self.import_worker = None
-        self.pending_zip = ""
-        self.preview_report = None
-        self.setObjectName("syncPage")
-        self.build_ui()
-        self.refresh_counts()
+        self.ctx = ctx
+        self.setObjectName("SyncPage")
+        self._task: TaskThread | None = None
+        self._preview_thread: TaskThread | None = None
+        self._pending_zip: str = ""
 
-    def build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
-        root.setSpacing(12)
-        self.header = PageHeader("数据同步", "通过 zip 快照在 PC 与安卓之间对齐数据", self)
-        root.addWidget(self.header)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea{background: transparent; border: none;}")
+        outer.addWidget(scroll)
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        self.main_layout = QVBoxLayout(content)
+        self.main_layout.setContentsMargins(28, 22, 28, 28)
+        self.main_layout.setSpacing(14)
+        scroll.setWidget(content)
 
-        cards = QHBoxLayout()
-        cards.setSpacing(10)
-        self.card_offices = StatCard("网点", "0", "#2F6BFF", self)
-        self.card_postmarks = StatCard("跑戳记录", "0", "#2E9D63", self)
-        self.card_images = StatCard("戳图", "0", "#C98A00", self)
-        self.card_size = StatCard("数据库大小", "0 MB", "#6C757D", self)
-        for card in [self.card_offices, self.card_postmarks, self.card_images, self.card_size]:
-            cards.addWidget(card, 1)
-        root.addLayout(cards)
+        self.header = PageHeader("数据同步", "同步包与局域网直传放在一起：离线可带走，同一 Wi-Fi 下秒级合并")
+        self.main_layout.addWidget(self.header)
 
-        export_card = CardWidget(self)
-        export_layout = QVBoxLayout(export_card)
-        export_layout.setContentsMargins(18, 14, 18, 16)
-        export_layout.setSpacing(8)
-        export_layout.addWidget(StrongBodyLabel("导出数据快照", self))
-        export_layout.addWidget(BodyLabel(
-            "生成一个 .zip 文件，包含网点、跑戳记录与戳图，可复制到另一台设备导入。"
-            "导出包包含删除标记，导入后删除也会同步。", self))
-        self.compress_check = CheckBox("压缩图片（最长边 1600px，质量 85，原图不受影响）", self)
-        export_layout.addWidget(self.compress_check)
-        export_bar = QHBoxLayout()
-        self.export_btn = PrimaryPushButton("导出到文件…", self)
-        self.export_btn.clicked.connect(self.choose_export)
-        export_bar.addWidget(self.export_btn)
-        export_bar.addStretch(1)
-        export_layout.addLayout(export_bar)
-        self.export_progress = ProgressBar(self)
-        self.export_progress.setRange(0, 100)
-        self.export_progress.setValue(0)
-        self.export_progress.hide()
-        export_layout.addWidget(self.export_progress)
-        self.export_status = CaptionLabel("", self)
-        export_layout.addWidget(self.export_status)
-        root.addWidget(export_card)
+        # 设备卡
+        self.device_card = SurfaceCard(padding=18)
+        device_row = QHBoxLayout()
+        device_row.setSpacing(14)
+        icon_label = QLabel()
+        icon_label.setFixedSize(48, 48)
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pal = theme.palette()
+        icon_label.setStyleSheet(f"background:{pal['primary_soft']}; border-radius: 14px;")
+        icon_label.setPixmap(widgets.icon_pixmap(FluentIcon.APPLICATION, theme.qcolor("primary"), 24))
+        device_row.addWidget(icon_label)
+        info_col = QVBoxLayout()
+        info_col.setSpacing(2)
+        self.device_name_label = StrongBodyLabel("本机")
+        self.device_id_label = CaptionLabel("设备标识 —")
+        info_col.addWidget(self.device_name_label)
+        info_col.addWidget(self.device_id_label)
+        device_row.addLayout(info_col, 1)
+        self.counts_layout = QHBoxLayout()
+        self.counts_layout.setSpacing(8)
+        self.count_pills: dict[str, PillLabel] = {}
+        for key, text in (("offices", "网点"), ("postmarks", "跑戳"), ("images", "戳图")):
+            pill = PillLabel(f"{text} —", "primary")
+            self.count_pills[key] = pill
+            self.counts_layout.addWidget(pill)
+        device_row.addLayout(self.counts_layout)
+        self.device_card.body.addLayout(device_row)
+        self.main_layout.addWidget(self.device_card)
 
-        import_card = CardWidget(self)
-        import_layout = QVBoxLayout(import_card)
-        import_layout.setContentsMargins(18, 14, 18, 16)
-        import_layout.setSpacing(8)
-        import_layout.addWidget(StrongBodyLabel("导入并对齐数据", self))
-        import_layout.addWidget(BodyLabel(
-            "选择另一台设备导出的同步包。程序会先预览新增/更新/删除数量，"
-            "按 UID 与最后修改时间合并，不会覆盖更新的记录。", self))
-        pick_bar = QHBoxLayout()
-        self.pick_btn = PushButton("选择同步包…", self)
-        self.pick_btn.clicked.connect(self.choose_import)
-        self.zip_label = CaptionLabel("尚未选择文件", self)
-        pick_bar.addWidget(self.pick_btn)
-        pick_bar.addSpacing(8)
-        pick_bar.addWidget(self.zip_label, 1)
-        import_layout.addLayout(pick_bar)
-        self.preview_label = CaptionLabel("", self)
-        self.preview_label.setWordWrap(True)
-        import_layout.addWidget(self.preview_label)
-        self.backup_check = CheckBox("导入前自动备份数据库到 backups 文件夹", self)
-        self.backup_check.setChecked(True)
-        import_layout.addWidget(self.backup_check)
-        apply_bar = QHBoxLayout()
-        self.apply_btn = PrimaryPushButton("应用导入", self)
-        self.apply_btn.setEnabled(False)
-        self.apply_btn.clicked.connect(self.apply_import)
-        apply_bar.addWidget(self.apply_btn)
-        apply_bar.addStretch(1)
-        import_layout.addLayout(apply_bar)
-        self.import_progress = ProgressBar(self)
-        self.import_progress.setRange(0, 100)
-        self.import_progress.setValue(0)
-        self.import_progress.hide()
-        import_layout.addWidget(self.import_progress)
-        self.import_status = CaptionLabel("", self)
-        import_layout.addWidget(self.import_status)
-        root.addWidget(import_card)
+        # 分段切换
+        self.segment = SegmentedWidget()
+        self.segment.addItem(routeKey="package", text="同步包")
+        self.segment.addItem(routeKey="lan", text="局域网直传")
+        self.segment.setCurrentItem("package")
+        self.segment.currentItemChanged.connect(self._on_segment_changed)
+        self.main_layout.addWidget(self.segment, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        note = CardWidget(self)
-        note_layout = QVBoxLayout(note)
-        note_layout.setContentsMargins(18, 14, 18, 16)
-        note_layout.setSpacing(6)
-        note_layout.addWidget(StrongBodyLabel("说明", self))
-        note_layout.addWidget(BodyLabel(
-            "· 数据库 Post.db 属于私有数据，不会进入 Git 仓库，请只通过本页或手动复制同步。\n"
-            "· 同一网点在两台设备都修改时，以最后修改时间为准；删除采用软删除，可跨设备传播。\n"
-            "· 导入包中的图片按 UID 与 SHA-256 校验，重复导入不会重复插入。", self))
-        note_layout.addStretch(1)
-        root.addWidget(note)
-        root.addStretch(1)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._build_package_tab())
+        self.stack.addWidget(self._build_lan_tab())
+        self.main_layout.addWidget(self.stack)
+        self.main_layout.addWidget(self._build_history_section())
+        self.main_layout.addStretch(1)
 
-    def refresh_counts(self):
-        conn = connect(self.db_path)
+        self._lan_timer = QTimer(self)
+        self._lan_timer.setInterval(1500)
+        self._lan_timer.timeout.connect(self._refresh_lan_status)
+        self._lan_timer.start()
+        self.ctx.data_changed.connect(self.refresh)
+        QTimer.singleShot(0, self.refresh)
+
+    # ============================================================ 设备卡
+    def refresh(self) -> None:
+        conn = self.ctx.connect()
         try:
             counts = repo.database_counts(conn)
+            logs = repo.list_logs(conn, 10)
         finally:
             conn.close()
-        size = os.path.getsize(self.db_path) / (1024 * 1024) if os.path.exists(self.db_path) else 0
-        self.card_offices.set_value(str(counts["offices"]))
-        self.card_postmarks.set_value(str(counts["postmarks"]))
-        self.card_images.set_value(str(counts["images"]))
-        self.card_size.set_value(f"{size:.0f} MB")
+        self.device_name_label.setText(self.ctx.device_name())
+        self.device_id_label.setText(f"设备标识 {self.ctx.device_id()[:8]} · 数据库 {Path(self.ctx.db_path).name}")
+        self.count_pills["offices"].set_status(f"网点 {counts['offices']:,}", "primary")
+        self.count_pills["postmarks"].set_status(f"跑戳 {counts['postmarks']:,}", "blue")
+        self.count_pills["images"].set_status(f"戳图 {counts['images']:,}", "amber")
+        self._refresh_history(logs)
+        self._refresh_lan_status()
 
-    def choose_export(self):
-        default = f"邮戳集邮册_同步_{datetime.now().strftime('%Y%m%d_%H%M')}.zip"
-        path, _ = QFileDialog.getSaveFileName(self, "导出同步包", str(Path.home() / default),
-                                              "同步包 (*.zip)")
+    # ============================================================ 同步包
+    def _build_package_tab(self) -> QWidget:
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        export_card = SurfaceCard(padding=18)
+        export_card.body.addWidget(card_title("导出同步包（.zip）"))
+        desc = CaptionLabel("把当前数据打包成一个文件，拷到另一台设备后导入即可合并。图片采用原样存储（可选压缩），导出结束时生成清单校验值。")
+        desc.setWordWrap(True)
+        export_card.body.addWidget(desc)
+        opts = QHBoxLayout()
+        opts.setSpacing(16)
+        self.compress_switch = SwitchButton()
+        self.compress_switch.setOnText("压缩")
+        self.compress_switch.setOffText("原图")
+        self.compress_switch.setChecked(False)
+        opts.addWidget(BodyLabel("戳图压缩（1600px · 质量85）"))
+        opts.addWidget(self.compress_switch)
+        self.incremental_switch = SwitchButton()
+        self.incremental_switch.setOnText("增量")
+        self.incremental_switch.setOffText("全部")
+        self.incremental_switch.setChecked(False)
+        self.incremental_switch.checkedChanged.connect(self._on_incremental_toggle)
+        opts.addSpacing(12)
+        opts.addWidget(BodyLabel("仅导出变更"))
+        opts.addWidget(self.incremental_switch)
+        self.since_edit = LineEdit()
+        self.since_edit.setPlaceholderText("留空 = 上次同步时间（YYYY-MM-DD）")
+        self.since_edit.setFixedWidth(230)
+        self.since_edit.setEnabled(False)
+        opts.addWidget(self.since_edit)
+        opts.addStretch(1)
+        export_card.body.addLayout(opts)
+        export_row = QHBoxLayout()
+        self.export_btn = PrimaryPushButton(FluentIcon.SAVE_AS, "选择保存位置并导出")
+        self.export_btn.clicked.connect(self._start_export)
+        self.export_status = CaptionLabel("同步包包含：网点、跑戳状态、戳图与校验清单")
+        export_row.addWidget(self.export_btn)
+        export_row.addWidget(self.export_status, 1)
+        export_card.body.addLayout(export_row)
+        self.export_progress = IndeterminateProgressBar()
+        self.export_progress.setVisible(False)
+        export_card.body.addWidget(self.export_progress)
+        layout.addWidget(export_card)
+
+        import_card = SurfaceCard(padding=18)
+        import_card.body.addWidget(card_title("导入同步包"))
+        desc2 = CaptionLabel("先预览差异，再确认合并；合并前自动备份当前数据库，校验失败或异常时整包回滚。")
+        desc2.setWordWrap(True)
+        import_card.body.addWidget(desc2)
+        import_row = QHBoxLayout()
+        self.import_btn = PrimaryPushButton(FluentIcon.FOLDER, "选择同步包并预览…")
+        self.import_btn.clicked.connect(self._start_preview)
+        self.import_status = CaptionLabel("支持 v1 / v2 同步包")
+        import_row.addWidget(self.import_btn)
+        import_row.addWidget(self.import_status, 1)
+        import_card.body.addLayout(import_row)
+        self.import_progress = IndeterminateProgressBar()
+        self.import_progress.setVisible(False)
+        import_card.body.addWidget(self.import_progress)
+        layout.addWidget(import_card)
+        return page
+
+    def _on_incremental_toggle(self, checked: bool) -> None:
+        self.since_edit.setEnabled(checked)
+        if checked and not self.since_edit.text().strip():
+            conn = self.ctx.connect()
+            try:
+                last = get_meta(conn, "last_sync_at") or get_meta(conn, "last_auto_update") or ""
+            finally:
+                conn.close()
+            if last:
+                self.since_edit.setText(last[:10])
+
+    def _set_busy(self, busy: bool, which: str) -> None:
+        if which == "export":
+            self.export_btn.setEnabled(not busy)
+            self.export_progress.setVisible(busy)
+        elif which == "import":
+            self.import_btn.setEnabled(not busy)
+            self.import_progress.setVisible(busy)
+
+    def _start_export(self) -> None:
+        if self._task and self._task.isRunning():
+            return
+        default_name = f"StampAlbum_{datetime.now().strftime('%Y%m%d_%H%M')}.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "保存同步包", default_name, "同步包 (*.zip)")
         if not path:
             return
-        self.export_btn.setEnabled(False)
-        self.export_progress.show()
-        self.export_progress.setRange(0, 100)
-        self.export_progress.setValue(0)
-        self.export_status.setText("正在准备导出…")
-        self.export_worker = ExportWorker(self.db_path, path, self.compress_check.isChecked(), self)
-        self.export_worker.progress.connect(self.on_export_progress)
-        self.export_worker.done.connect(self.on_export_done)
-        self.export_worker.failed.connect(self.on_export_failed)
-        self.export_worker.start()
+        compress = self.compress_switch.isChecked()
+        since = ""
+        if self.incremental_switch.isChecked():
+            since = self.since_edit.text().strip()
+            if not since:
+                conn = self.ctx.connect()
+                try:
+                    since = (get_meta(conn, "last_sync_at") or "2000-01-01")[:10]
+                finally:
+                    conn.close()
+            else:
+                since = since.replace(" ", "T")
+                if len(since) == 10:
+                    since += "T00:00:00.000Z"
+        self._set_busy(True, "export")
+        self.export_status.setText("正在导出…")
 
-    def on_export_progress(self, stage: str, current: int, total: int):
-        percent = int(current / total * 100) if total else 0
-        self.export_progress.setValue(percent)
-        self.export_status.setText(f"{stage}… {percent}%")
+        def job(progress):
+            return sync.export_zip(self.ctx.db_path, path, compress_images=compress,
+                                   progress=progress, incremental_since=since)
 
-    def on_export_done(self, result: dict):
-        self.export_btn.setEnabled(True)
-        self.export_progress.setValue(100)
-        size_mb = result["size"] / (1024 * 1024)
-        self.export_status.setText(f"已导出：{result['path']}（{size_mb:.1f} MB）")
-        toast(self, "success", "导出完成", f"同步包已生成，大小 {size_mb:.1f} MB")
-        self.export_worker = None
+        self._task = TaskThread(job, self)
+        self._task.progress.connect(lambda stage, cur, total: self.export_status.setText(f"{stage} {cur}/{total}"))
+        self._task.done.connect(self._on_export_done)
+        self._task.failed.connect(lambda msg: self._on_task_failed("export", msg))
+        self._task.start()
 
-    def on_export_failed(self, message: str):
-        self.export_btn.setEnabled(True)
-        self.export_progress.hide()
-        self.export_status.setText("导出失败")
-        toast(self, "error", "导出失败", message)
-        self.export_worker = None
+    def _on_export_done(self, result: dict) -> None:
+        self._set_busy(False, "export")
+        size_mb = result["size"] / 1024 / 1024
+        counts = result["counts"]
+        self.export_status.setText(
+            f"已导出 {Path(result['path']).name}（{size_mb:.1f} MB，用时 {result['elapsed']} 秒，"
+            f"网点 {counts['offices']} / 跑戳 {counts['postmarks']} / 戳图 {counts['image_files']}）")
+        conn = self.ctx.connect()
+        try:
+            set_meta(conn, "last_sync_at", sync.utc_now())
+            conn.commit()
+        finally:
+            conn.close()
+        self.ctx.log("sync", f"导出同步包：网点 {counts['offices']}、跑戳 {counts['postmarks']}、"
+                             f"戳图 {counts['image_files']}（{size_mb:.1f} MB）→ {Path(result['path']).name}")
+        widgets.toast(self, "success", "同步包导出完成", f"{size_mb:.1f} MB · 用时 {result['elapsed']} 秒")
+        self.ctx.notify_data_changed()
 
-    def choose_import(self):
+    def _start_preview(self) -> None:
+        if self._task and self._task.isRunning():
+            return
         path, _ = QFileDialog.getOpenFileName(self, "选择同步包", "", "同步包 (*.zip)")
         if not path:
             return
-        try:
-            manifest = read_manifest(path)
-            report = merge_zip(self.db_path, path, None, apply=False)
-        except (SyncError, Exception) as exc:
-            toast(self, "error", "无法读取同步包", str(exc))
+        self._pending_zip = path
+        self._set_busy(True, "import")
+        self.import_status.setText("正在校验同步包并预计算差异…")
+
+        def job(progress):
+            return sync.merge_zip(self.ctx.db_path, path, backup_dir=None, apply=False, progress=progress)
+
+        self._preview_thread = TaskThread(job, self)
+        self._preview_thread.progress.connect(lambda stage, cur, total: self.import_status.setText(f"{stage} {cur}/{total}"))
+        self._preview_thread.done.connect(self._on_preview_done)
+        self._preview_thread.failed.connect(lambda msg: self._on_task_failed("import", msg))
+        self._preview_thread.start()
+
+    def _on_preview_done(self, report: dict) -> None:
+        self._set_busy(False, "import")
+        dialog = SyncPreviewDialog(report, self)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            self.import_status.setText("已取消导入")
             return
-        self.pending_zip = path
-        self.preview_report = report
-        self.zip_label.setText(Path(path).name)
-        counts = manifest.get("counts", {})
-        r = report
-        self.preview_label.setText(
-            f"导出时间：{manifest.get('exported_at', '-')} · 来源：{manifest.get('device_name', '-')}"
-            f"（{manifest.get('image_mode', '-')}）\n"
-            f"包内：网点 {counts.get('offices', 0)} / 跑戳 {counts.get('postmarks', 0)} / 图片 {counts.get('images', 0)}\n"
-            f"预计：网点 新增 {r['offices']['added']} 更新 {r['offices']['updated']} "
-            f"删除 {r['offices']['deleted']} · 跑戳 新增 {r['postmarks']['added']} "
-            f"更新 {r['postmarks']['updated']} · 图片 新增 {r['images']['added']} "
-            f"更新 {r['images']['updated']}"
-        )
-        self.apply_btn.setEnabled(True)
-        toast(self, "success", "同步包有效", "已生成合并预览，确认后可应用导入")
+        self._start_merge()
 
-    def apply_import(self):
-        if not self.pending_zip or not self.preview_report:
+    def _start_merge(self) -> None:
+        path = self._pending_zip
+        self._set_busy(True, "import")
+        self.import_status.setText("正在备份并合并…")
+
+        def job(progress):
+            return sync.merge_zip(self.ctx.db_path, path, backup_dir=self.ctx.backups_dir,
+                                  apply=True, progress=progress)
+
+        self._task = TaskThread(job, self)
+        self._task.progress.connect(lambda stage, cur, total: self.import_status.setText(f"{stage} {cur}/{total}"))
+        self._task.done.connect(self._on_merge_done)
+        self._task.failed.connect(lambda msg: self._on_task_failed("import", msg))
+        self._task.start()
+
+    def _on_merge_done(self, report: dict) -> None:
+        self._set_busy(False, "import")
+        offices = report["offices"]
+        postmarks = report["postmarks"]
+        images = report["images"]
+        summary = (f"网点 +{offices['added']}/~{offices['updated']}/-{offices['deleted']}，"
+                   f"跑戳 +{postmarks['added']}/~{postmarks['updated']}，"
+                   f"戳图 +{images['added']}/~{images['updated']}")
+        self.import_status.setText(f"合并完成：{summary}（{report['elapsed']} 秒）")
+        self.ctx.log("import", f"导入同步包：{summary}；冲突 {report.get('conflicts', 0)} 项")
+        widgets.toast(self, "success", "同步包合并完成", summary)
+        self.ctx.notify_data_changed()
+
+    def _on_task_failed(self, which: str, message: str) -> None:
+        self._set_busy(False, which)
+        if which == "export":
+            self.export_status.setText(f"导出失败：{message}")
+        else:
+            self.import_status.setText(f"导入失败：{message}")
+        widgets.toast(self, "error", "操作失败", message)
+
+    # ============================================================ 局域网直传
+    def _build_lan_tab(self) -> QWidget:
+        page = QWidget()
+        page.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        server_card = SurfaceCard(padding=18)
+        head = QHBoxLayout()
+        head.addWidget(card_title("局域网直传服务"))
+        self.lan_pill = PillLabel("未开启", "red")
+        head.addWidget(self.lan_pill)
+        head.addStretch(1)
+        self.lan_switch = SwitchButton()
+        self.lan_switch.setOnText("已开启")
+        self.lan_switch.setOffText("已关闭")
+        self.lan_switch.setChecked(False)
+        self.lan_switch.checkedChanged.connect(self._toggle_lan)
+        head.addWidget(self.lan_switch)
+        server_card.body.addLayout(head)
+        desc = CaptionLabel("同一 Wi-Fi 下，手机端打开「数据同步 → 局域网直传」自动发现本机，或手动输入下方地址与配对码。"
+                            "快照 gzip 压缩 + ETag 复用，只补传缺失戳图并校验 SHA-256。")
+        desc.setWordWrap(True)
+        server_card.body.addWidget(desc)
+
+        addr_row = QHBoxLayout()
+        addr_row.setSpacing(8)
+        addr_row.addWidget(BodyLabel("服务地址"))
+        self.addr_combo = ComboBox()
+        self.addr_combo.setMinimumWidth(210)
+        self.addr_combo.currentTextChanged.connect(lambda _: self._update_qr_payload())
+        addr_row.addWidget(self.addr_combo)
+        self.copy_addr_btn = PushButton(FluentIcon.COPY, "复制")
+        self.copy_addr_btn.clicked.connect(self._copy_address)
+        addr_row.addWidget(self.copy_addr_btn)
+        addr_row.addSpacing(10)
+        addr_row.addWidget(BodyLabel("端口"))
+        self.port_spin = SpinBox()
+        self.port_spin.setRange(1024, 65535)
+        self.port_spin.setValue(int(self.ctx.settings.get("lan_port") or lan.DEFAULT_PORT))
+        self.port_spin.setFixedWidth(110)
+        addr_row.addWidget(self.port_spin)
+        addr_row.addStretch(1)
+        server_card.body.addLayout(addr_row)
+
+        pin_row = QHBoxLayout()
+        pin_row.setSpacing(10)
+        pin_row.addWidget(BodyLabel("配对码"))
+        self.pin_label = QLabel("— — —")
+        self.pin_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.pin_label.setStyleSheet(
+            f"font-size: 30px; font-weight: 700; letter-spacing: 6px; color: {theme.palette()['primary']};")
+        pin_row.addWidget(self.pin_label)
+        self.rotate_pin_btn = PushButton("轮换配对码")
+        self.rotate_pin_btn.clicked.connect(self._rotate_pin)
+        pin_row.addWidget(self.rotate_pin_btn)
+        self.qr_btn = PushButton(FluentIcon.QRCODE, "扫码配对")
+        self.qr_btn.clicked.connect(self._show_qr)
+        pin_row.addWidget(self.qr_btn)
+        pin_row.addStretch(1)
+        server_card.body.addLayout(pin_row)
+        self.lan_hint = CaptionLabel("安全提示：配对码连续输错 5 次将锁定该设备 60 秒；令牌 12 小时有效，轮换配对码会立即使所有旧令牌失效。")
+        self.lan_hint.setWordWrap(True)
+        server_card.body.addWidget(self.lan_hint)
+        layout.addWidget(server_card)
+
+        devices_card = SurfaceCard(padding=16)
+        devices_card.body.addWidget(card_title("已配对设备"))
+        self.devices_layout = QVBoxLayout()
+        self.devices_layout.setSpacing(6)
+        devices_card.body.addLayout(self.devices_layout)
+        self.devices_empty = CaptionLabel("暂无设备连接。")
+        devices_card.body.addWidget(self.devices_empty)
+        layout.addWidget(devices_card)
+
+        events_card = SurfaceCard(padding=16)
+        events_card.body.addWidget(card_title("传输动态"))
+        self.events_layout = QVBoxLayout()
+        self.events_layout.setSpacing(5)
+        events_card.body.addLayout(self.events_layout)
+        layout.addWidget(events_card)
+        self._set_lan_controls(False)
+        return page
+
+    def _on_segment_changed(self) -> None:
+        key = self.segment.currentRouteKey()
+        self.stack.setCurrentIndex(1 if key == "lan" else 0)
+
+    def _set_lan_controls(self, running: bool) -> None:
+        self.port_spin.setEnabled(not running)
+        self.rotate_pin_btn.setEnabled(running)
+        self.qr_btn.setEnabled(running)
+        self.copy_addr_btn.setEnabled(running)
+
+    def _toggle_lan(self, checked: bool) -> None:
+        if checked:
+            port = int(self.port_spin.value())
+            ok, error = self.ctx.start_lan(port)
+            if not ok:
+                self.lan_switch.blockSignals(True)
+                self.lan_switch.setChecked(False)
+                self.lan_switch.blockSignals(False)
+                widgets.toast(self, "error", "无法开启局域网服务", f"端口 {port} 可能被占用：{error}")
+                return
+            self.ctx.settings["lan_port"] = port
+            self.ctx.save_settings()
+        else:
+            self.ctx.stop_lan()
+        self._refresh_lan_status()
+        self.refresh()
+
+    def _rotate_pin(self) -> None:
+        if self.ctx.lan_server:
+            self.ctx.lan_server.rotate_pin()
+            self._refresh_lan_status()
+            widgets.toast(self, "success", "已轮换配对码", "已配对的设备需要重新输入新配对码")
+
+    def _qr_payload(self) -> str:
+        host = self.addr_combo.currentText().strip()
+        port = self.ctx.lan_server.active_port if self.ctx.lan_server else int(self.port_spin.value())
+        pin = self.ctx.lan_server.pin if self.ctx.lan_server else ""
+        host = host.replace("http://", "").split(":")[0]
+        return f"stampalbum://pair?host={host}&port={port}&pin={pin}"
+
+    def _update_qr_payload(self) -> None:
+        pass
+
+    def _show_qr(self) -> None:
+        if not self.ctx.lan_server:
             return
-        backup_dir = str(app_root() / "backups") if self.backup_check.isChecked() else ""
-        self.apply_btn.setEnabled(False)
-        self.pick_btn.setEnabled(False)
-        self.import_progress.show()
-        self.import_progress.setRange(0, 0)
-        self.import_status.setText("正在导入…")
-        self.import_worker = ImportWorker(self.db_path, self.pending_zip, backup_dir, self)
-        self.import_worker.progress.connect(self.on_import_progress)
-        self.import_worker.done.connect(self.on_import_done)
-        self.import_worker.failed.connect(self.on_import_failed)
-        self.import_worker.start()
+        PairQrDialog(self._qr_payload(), self).exec()
 
-    def on_import_progress(self, stage: str, current: int, total: int):
-        if total <= 1 and stage.startswith("正在备份"):
-            self.import_progress.setRange(0, 0)
-            self.import_status.setText("正在备份数据库…")
+    def _copy_address(self) -> None:
+        text = self.addr_combo.currentText()
+        if text:
+            QGuiApplication.clipboard().setText(text)
+            widgets.toast(self, "success", "地址已复制", text)
+
+    def _refresh_lan_status(self) -> None:
+        server = self.ctx.lan_server
+        running = bool(server and server.running)
+        self.lan_pill.set_status("运行中" if running else "未开启", "green" if running else "red")
+        if running:
+            addresses = server.addresses()
+            port = server.active_port
+            current = self.addr_combo.currentText()
+            self.addr_combo.blockSignals(True)
+            self.addr_combo.clear()
+            for ip in addresses:
+                self.addr_combo.addItem(f"http://{ip}:{port}")
+            self.addr_combo.blockSignals(False)
+            if current in [self.addr_combo.itemText(i) for i in range(self.addr_combo.count())]:
+                self.addr_combo.setCurrentText(current)
+            self.pin_label.setText(" ".join(server.pin[i:i + 3] for i in range(0, 6, 3)))
+            self.rotate_pin_btn.setEnabled(True)
+            self.qr_btn.setEnabled(True)
+            self.copy_addr_btn.setEnabled(True)
+            self.port_spin.setEnabled(False)
+        else:
+            self.pin_label.setText("— — —")
+            if self.addr_combo.count() == 0:
+                self.addr_combo.addItem("服务未开启")
+            self._set_lan_controls(False)
+        if self.lan_switch.isChecked() != running:
+            self.lan_switch.blockSignals(True)
+            self.lan_switch.setChecked(running)
+            self.lan_switch.blockSignals(False)
+
+        # 已配对设备
+        while self.devices_layout.count():
+            item = self.devices_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        devices = server.paired_devices() if running else []
+        self.devices_empty.setVisible(not devices)
+        for device in devices:
+            minutes = device["expires_in"] // 60
+            row = QLabel(f"📱 {device['name']} · {device['ip']} · 令牌剩余 {minutes} 分钟")
+            self.devices_layout.addWidget(row)
+
+        # 传输动态
+        events = list(self.ctx.lan_events)[-10:][::-1]
+        while self.events_layout.count():
+            item = self.events_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not events:
+            self.events_layout.addWidget(CaptionLabel("暂无传输记录。"))
+        for ts, message in events:
+            label = QLabel(f"{ts}  {message}")
+            label.setWordWrap(True)
+            self.events_layout.addWidget(label)
+
+    # ============================================================ 历史
+    def _build_history_section(self):
+        card = SurfaceCard(padding=16)
+        self.history_title = card_title("同步与传输记录")
+        card.body.addWidget(self.history_title)
+        self.history_layout = QVBoxLayout()
+        self.history_layout.setSpacing(5)
+        card.body.addLayout(self.history_layout)
+        return card
+
+    def _refresh_history(self, logs) -> None:
+        while self.history_layout.count():
+            item = self.history_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not logs:
+            self.history_layout.addWidget(CaptionLabel("暂无记录。"))
             return
-        self.import_progress.setRange(0, 100)
-        percent = int(current / total * 100) if total else 0
-        self.import_progress.setValue(percent)
-        self.import_status.setText(f"{stage}… {percent}%")
+        for entry in logs[:8]:
+            kind = entry["Kind"]
+            kind_name = {"update": "官网更新", "sync": "同步包", "lan": "局域网", "import": "导入",
+                         "edit": "编辑", "backup": "备份"}.get(kind, kind)
+            row = QLabel(f"{format_time(entry['Ts'])} · [{kind_name}] {entry['Summary']}")
+            row.setWordWrap(True)
+            self.history_layout.addWidget(row)
 
-    def on_import_done(self, report: dict):
-        self.import_progress.setRange(0, 100)
-        self.import_progress.setValue(100)
-        self.import_status.setText("导入完成")
-        self.pick_btn.setEnabled(True)
-        self.apply_btn.setEnabled(True)
-        self.import_worker = None
-        r = report
-        toast(self, "success", "导入完成",
-              f"网点 +{r['offices']['added']} ~{r['offices']['updated']} -{r['offices']['deleted']}；"
-              f"跑戳 +{r['postmarks']['added']} ~{r['postmarks']['updated']}；"
-              f"图片 +{r['images']['added']} ~{r['images']['updated']}")
-        self.refresh_counts()
-        window = self.window()
-        if hasattr(window, "refresh_all"):
-            window.refresh_all()
+    def shutdown(self) -> None:
+        """窗口关闭时调用：停止后台线程等待，局域网由上下文处理。"""
+        for thread in (self._task, self._preview_thread):
+            if thread and thread.isRunning():
+                thread.wait(3000)
 
-    def on_import_failed(self, message: str):
-        self.pick_btn.setEnabled(True)
-        self.apply_btn.setEnabled(True)
-        self.import_progress.hide()
-        self.import_status.setText("导入失败")
-        toast(self, "error", "导入失败", message)
-        self.import_worker = None
-
-    def refresh(self):
-        self.refresh_counts()
+    def on_theme_changed(self) -> None:
+        self.refresh()

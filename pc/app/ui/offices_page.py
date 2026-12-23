@@ -1,836 +1,816 @@
-"""网点管理页：检索、分页、详情、跑戳记录、戳图、官网更新。"""
+"""网点管理：全字段搜索/筛选/排序、分页表格、详情侧栏（编辑资料、跑戳记录、戳图、定位）。"""
 from __future__ import annotations
 
-import math
-from typing import Optional
+import io
+from datetime import datetime
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QIcon, QPixmap
-from PySide6.QtWidgets import (
-    QAbstractItemView, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QListWidget,
-    QListWidgetItem, QScrollArea, QSplitter, QTableWidgetItem, QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFormLayout, QFrame,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea,
+                               QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, LineEdit,
+                            PrimaryPushButton, PushButton, SearchLineEdit, StrongBodyLabel,
+                            SwitchButton, TransparentToolButton)
 
-from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, ComboBox, FluentIcon as FIF, LineEdit,
-    PrimaryPushButton, PushButton, SearchLineEdit,
-    StrongBodyLabel, TableWidget, TextEdit,
-)
+from .. import backup, geo, repo
+from ..context import AppContext
+from . import theme, widgets
+from .dialogs import AddOfficeDialog, ImageViewerDialog
+from .widgets import EmptyState, PageHeader, PillLabel, SurfaceCard, card_title, precision_label
 
-from .. import official, repo
-from ..db import connect
-from .dialogs import (
-    AddOfficeDialog, CompareDialog, FetchSingleWorker, ImageViewer,
-    ImportWebDialog, ask, toast,
-)
-from .theme import paint_status_item, style_table
-from .widgets import LegendChip, PageHeader
+
+class ClickableLabel(QLabel):
+    clicked = Signal()
+    rightClicked = Signal()
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.rightClicked.emit()
+        super().mousePressEvent(event)
+
+
+class OfficeEditDialog(QDialog):
+    def __init__(self, office, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("编辑网点资料")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+        layout.addWidget(widgets.SubtitleLabel("编辑网点资料"))
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.fields: dict[str, QLineEdit] = {}
+        for key, label, value in (
+            ("Province", "省份", office["Province"]), ("City", "城市", office["City"]),
+            ("County", "区县", office["County"]), ("Sitename", "网点名称", office["Sitename"]),
+            ("SiteSuffix", "名称后缀", office["SiteSuffix"]), ("ZipCode", "邮编", office["ZipCode"]),
+            ("Address", "地址", office["Address"]), ("Phone", "电话", office["Phone"]),
+            ("Time", "营业时间", office["Time"]),
+        ):
+            edit = LineEdit()
+            edit.setText(str(value or ""))
+            self.fields[key] = edit
+            form.addRow(label, edit)
+        self.jinrong_combo = ComboBox()
+        self.jinrong_combo.addItems(["是", "否"])
+        current_jr = (office["Jinrong"] or "").strip()
+        self.jinrong_combo.setCurrentText("是" if current_jr in ("是", "1", "true", "True") else "否")
+        if current_jr and current_jr not in ("是", "否"):
+            self.jinrong_combo.addItem(current_jr)
+            self.jinrong_combo.setCurrentText(current_jr)
+        form.addRow("金融业务", self.jinrong_combo)
+        layout.addLayout(form)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = PushButton("取消")
+        cancel.clicked.connect(self.reject)
+        ok = PrimaryPushButton("保存")
+        ok.clicked.connect(self.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(ok)
+        layout.addLayout(buttons)
+
+    def values(self) -> list[str]:
+        return [
+            self.fields["Province"].text().strip(), self.fields["City"].text().strip(),
+            self.fields["County"].text().strip(), self.fields["Sitename"].text().strip(),
+            self.fields["SiteSuffix"].text().strip(), self.fields["ZipCode"].text().strip(),
+            self.fields["Address"].text().strip(), self.jinrong_combo.currentText().strip(),
+            self.fields["Phone"].text().strip(), self.fields["Time"].text().strip(),
+        ]
 
 
 class OfficesPage(QWidget):
-    def __init__(self, db_path: str, settings: dict, parent=None):
+    def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
-        self.db_path = db_path
-        self.settings = settings
-        self.current_post_id: Optional[int] = None
-        self.current_page = 0
-        self.page_size = int(settings.get("page_size", 20) or 20)
-        self.total_records = 0
-        self.search_text = ""
-        self.filter_province = ""
-        self.filter_city = ""
-        self.filter_county = ""
-        self.fetch_worker: Optional[FetchSingleWorker] = None
-        self.image_info: dict = {}
-        self.setObjectName("officesPage")
-        self.build_ui()
-        self.refresh_table()
+        self.ctx = ctx
+        self.setObjectName("OfficesPage")
+        self.page_size = int(ctx.settings.get("page_size") or 20)
+        self.offset = 0
+        self.total = 0
+        self.current_id: int | None = None
+        self._rows: list = []
+        self._images: list = []
+        self._loading = False
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(280)
+        self._search_timer.timeout.connect(self._reset_and_query)
 
-    # ---------------- 界面 ----------------
-    def build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
+        root.setContentsMargins(28, 22, 28, 22)
         root.setSpacing(12)
 
-        top = QHBoxLayout()
-        self.header = PageHeader("网点管理", "正在加载…", self)
-        top.addWidget(self.header, 1)
-        self.import_btn = PushButton(FIF.CLOUD_DOWNLOAD, "官网导入", self)
-        self.add_btn = PrimaryPushButton(FIF.ADD, "新增网点", self)
-        top.addWidget(self.import_btn)
-        top.addWidget(self.add_btn)
-        root.addLayout(top)
+        header = PageHeader("网点管理", "搜索、筛选并维护每一个邮政网点的资料与跑戳记录")
+        add_btn = PushButton(FluentIcon.ADD, "新增网点")
+        add_btn.clicked.connect(self._add_office)
+        export_btn = PushButton(FluentIcon.SAVE_AS, "导出 CSV")
+        export_btn.clicked.connect(self._export_csv)
+        update_btn = PrimaryPushButton(FluentIcon.CLOUD, "官网更新")
+        update_btn.clicked.connect(lambda: ctx.navigate("update"))
+        header.actions_layout.addWidget(add_btn)
+        header.actions_layout.addWidget(export_btn)
+        header.actions_layout.addWidget(update_btn)
+        root.addWidget(header)
 
-        filter_card = CardWidget(self)
-        filter_layout = QVBoxLayout(filter_card)
-        filter_layout.setContentsMargins(16, 12, 16, 10)
-        filter_layout.setSpacing(8)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        self.search_edit = SearchLineEdit(self)
-        self.search_edit.setPlaceholderText("搜索网点名称")
-        self.search_edit.setFixedWidth(230)
-        self.search_edit.textChanged.connect(self.on_search_changed)
-        row.addWidget(self.search_edit)
-        row.addSpacing(6)
-        row.addWidget(BodyLabel("省", self))
-        self.province_combo = ComboBox(self)
-        self.province_combo.setFixedWidth(120)
-        self.province_combo.currentIndexChanged.connect(self.on_province_changed)
-        row.addWidget(self.province_combo)
-        row.addWidget(BodyLabel("市", self))
-        self.city_combo = ComboBox(self)
-        self.city_combo.setFixedWidth(120)
-        self.city_combo.currentIndexChanged.connect(self.on_city_changed)
-        row.addWidget(self.city_combo)
-        row.addWidget(BodyLabel("区/县", self))
-        self.county_combo = ComboBox(self)
-        self.county_combo.setFixedWidth(120)
-        self.county_combo.currentIndexChanged.connect(self.on_county_changed)
-        row.addWidget(self.county_combo)
-        self.reset_btn = PushButton("重置筛选", self)
-        self.reset_btn.clicked.connect(self.reset_filters)
-        row.addWidget(self.reset_btn)
-        row.addStretch(1)
-        self.total_label = CaptionLabel("", self)
-        row.addWidget(self.total_label)
-        filter_layout.addLayout(row)
-
-        legend = QHBoxLayout()
-        legend.setSpacing(8)
-        legend.addWidget(CaptionLabel("集邮状态：", self))
-        legend.addWidget(LegendChip("全集 / 已集(无景)", "green", self))
-        legend.addWidget(LegendChip("部分", "yellow", self))
-        legend.addWidget(LegendChip("未集", "red", self))
-        legend.addStretch(1)
-        filter_layout.addLayout(legend)
+        # ---------------- 筛选区
+        filter_card = SurfaceCard(padding=12)
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.search_edit = SearchLineEdit()
+        self.search_edit.setPlaceholderText("搜索网点名称 / 地址 / 邮编 / 电话 / 区县")
+        self.search_edit.setMinimumWidth(260)
+        self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
+        self.province_combo = ComboBox()
+        self.province_combo.setMinimumWidth(118)
+        self.city_combo = ComboBox()
+        self.city_combo.setMinimumWidth(110)
+        self.county_combo = ComboBox()
+        self.county_combo.setMinimumWidth(100)
+        self.status_combo = ComboBox()
+        self.status_combo.setMinimumWidth(128)
+        self.status_combo.addItems([x[0] for x in self.STATUS_OPTIONS])
+        self.sort_combo = ComboBox()
+        self.sort_combo.addItems(["按编号", "按地区", "按名称", "最近更新"])
+        self.fav_check = CheckBox("只看想去")
+        reset_btn = TransparentToolButton(FluentIcon.ROTATE)
+        reset_btn.setToolTip("重置筛选")
+        reset_btn.clicked.connect(self._reset_filters)
+        for widget in (self.search_edit, self.province_combo, self.city_combo, self.county_combo,
+                       self.status_combo, self.sort_combo, self.fav_check, reset_btn):
+            row1.addWidget(widget)
+        row1.addStretch(1)
+        filter_card.body.addLayout(row1)
+        row2 = QHBoxLayout()
+        self.count_label = CaptionLabel("共 0 条")
+        self.page_label = CaptionLabel("第 1 / 1 页")
+        self.prev_btn = PushButton("上一页")
+        self.next_btn = PushButton("下一页")
+        self.prev_btn.clicked.connect(lambda: self._turn_page(-1))
+        self.next_btn.clicked.connect(lambda: self._turn_page(1))
+        row2.addWidget(self.count_label)
+        row2.addStretch(1)
+        row2.addWidget(self.page_label)
+        row2.addWidget(self.prev_btn)
+        row2.addWidget(self.next_btn)
+        filter_card.body.addLayout(row2)
         root.addWidget(filter_card)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(10)
+        # ---------------- 主体：表格 + 详情
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(8)
+        splitter.setStyleSheet("QSplitter::handle{background: transparent;}")
 
-        left = CardWidget(self)
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(12, 12, 12, 12)
-        left_layout.setSpacing(8)
-        self.table = TableWidget(self)
-        style_table(self.table)
-        table_font = self.table.font()
-        table_font.setPointSize(9)
-        self.table.setFont(table_font)
-        self.table.cellClicked.connect(self.on_cell_clicked)
-        self.table.setColumnCount(12)
-        self.table.setHorizontalHeaderLabels([
-            "ID", "省", "市", "县", "网点名称", "名称后缀", "邮编",
-            "地址", "金融业务", "电话", "营业时间", "集邮状态",
-        ])
-        self.table.hideColumn(0)
-        for index, width in enumerate([60, 80, 80, 80, 120, 70, 76, 82, 64, 110, 180, 100]):
+        self.table = QTableWidget(0, 10)
+        self.table.setHorizontalHeaderLabels(["想去", "省份", "城市", "区县", "网点名称", "邮编", "地址", "日戳", "景戳", "定位"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAlternatingRowColors(False)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.verticalHeader().setDefaultSectionSize(40)
+        header_view = self.table.horizontalHeader()
+        header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header_view.setStretchLastSection(False)
+        widths = [52, 86, 86, 86, 170, 70, 230, 62, 62, 78]
+        for index, width in enumerate(widths):
             self.table.setColumnWidth(index, width)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.compact_columns = True
-        for column in (5, 9, 10):
-            self.table.setColumnHidden(column, True)
-        left_layout.addWidget(self.table, 1)
+        header_view.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(self._on_selection)
+        self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.cellDoubleClicked.connect(lambda row, col: self._open_viewer_for_row(row))
+        splitter.addWidget(self.table)
 
-        pager = QHBoxLayout()
-        self.prev_btn = PushButton("上一页", self)
-        self.next_btn = PushButton("下一页", self)
-        self.page_label = CaptionLabel("", self)
-        self.page_size_combo = ComboBox(self)
-        self.page_size_combo.setFixedWidth(90)
-        for value in sorted({5, 10, 20, 30, 50, 100, self.page_size}):
-            self.page_size_combo.addItem(str(value), userData=value)
-        self.page_size_combo.setCurrentIndex(self.page_size_combo.findData(self.page_size))
-        self.page_size_combo.currentIndexChanged.connect(self.change_page_size)
-        pager.addWidget(self.prev_btn)
-        pager.addWidget(self.next_btn)
-        pager.addSpacing(8)
-        pager.addWidget(self.page_label)
-        pager.addStretch(1)
-        pager.addWidget(BodyLabel("每页", self))
-        pager.addWidget(self.page_size_combo)
-        pager.addWidget(BodyLabel("条", self))
-        left_layout.addLayout(pager)
-
-        actions = QHBoxLayout()
-        self.del_btn = PushButton(FIF.DELETE, "删除选中", self)
-        self.refresh_btn = PushButton(FIF.SYNC, "刷新列表", self)
-        self.columns_btn = PushButton("显示全部列", self)
-        self.columns_btn.clicked.connect(self.toggle_columns)
-        actions.addWidget(self.del_btn)
-        actions.addWidget(self.refresh_btn)
-        actions.addWidget(self.columns_btn)
-        actions.addStretch(1)
-        left_layout.addLayout(actions)
-
-        right = QScrollArea(self)
-        right.setWidgetResizable(True)
-        right.setFrameShape(QFrame.Shape.NoFrame)
-        right.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        right.setAutoFillBackground(False)
-        right.viewport().setAutoFillBackground(False)
-        detail = QWidget()
-        detail.setObjectName("detailPanel")
-        detail.setAutoFillBackground(False)
-        detail_layout = QVBoxLayout(detail)
-        detail_layout.setContentsMargins(0, 0, 8, 0)
-        detail_layout.setSpacing(10)
-
-        self.info_card = CardWidget(self)
-        info_layout = QVBoxLayout(self.info_card)
-        info_layout.setContentsMargins(16, 12, 16, 14)
-        info_layout.setSpacing(8)
-        info_header = QHBoxLayout()
-        info_header.addWidget(StrongBodyLabel("邮局基本信息", self))
-        info_header.addStretch(1)
-        self.updated_label = CaptionLabel("", self)
-        info_header.addWidget(self.updated_label)
-        info_layout.addLayout(info_header)
-        form = QFormLayout()
-        form.setSpacing(8)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.edit_province = LineEdit(self)
-        self.edit_city = LineEdit(self)
-        self.edit_county = LineEdit(self)
-        self.edit_sitename = LineEdit(self)
-        self.edit_suffix = LineEdit(self)
-        self.edit_zip = LineEdit(self)
-        self.edit_address = LineEdit(self)
-        self.edit_jinrong = ComboBox(self)
-        self.edit_jinrong.addItems(["是", "否"])
-        self.edit_phone = LineEdit(self)
-        self.edit_time = LineEdit(self)
-        for label, widget in [
-            ("省", self.edit_province), ("市", self.edit_city), ("县", self.edit_county),
-            ("网点名称", self.edit_sitename), ("名称后缀", self.edit_suffix), ("邮编", self.edit_zip),
-            ("地址", self.edit_address), ("金融业务", self.edit_jinrong), ("电话", self.edit_phone),
-            ("营业时间", self.edit_time),
-        ]:
-            form.addRow(BodyLabel(label, self), widget)
-        info_layout.addLayout(form)
-        info_buttons = QHBoxLayout()
-        self.save_info_btn = PrimaryPushButton(FIF.SAVE, "保存修改", self)
-        self.download_btn = PushButton(FIF.CLOUD_DOWNLOAD, "从官网下载", self)
-        info_buttons.addWidget(self.save_info_btn)
-        info_buttons.addWidget(self.download_btn)
-        info_buttons.addStretch(1)
-        info_layout.addLayout(info_buttons)
-        detail_layout.addWidget(self.info_card)
-
-        self.postmark_card = CardWidget(self)
-        pm_layout = QVBoxLayout(self.postmark_card)
-        pm_layout.setContentsMargins(16, 12, 16, 14)
-        pm_layout.setSpacing(8)
-        pm_layout.addWidget(StrongBodyLabel("跑戳记录", self))
-        pm_form = QFormLayout()
-        pm_form.setSpacing(8)
-        self.status_ri_combo = ComboBox(self)
-        self.status_ri_combo.addItems(["未集", "已集"])
-        self.status_jing_combo = ComboBox(self)
-        self.status_jing_combo.addItems(["未集", "已集", "本局无景戳"])
-        self.note_edit = TextEdit(self)
-        self.note_edit.setFixedHeight(66)
-        self.jing_info_edit = TextEdit(self)
-        self.jing_info_edit.setFixedHeight(66)
-        pm_form.addRow(BodyLabel("日戳状态", self), self.status_ri_combo)
-        pm_form.addRow(BodyLabel("景戳状态", self), self.status_jing_combo)
-        pm_form.addRow(BodyLabel("备注", self), self.note_edit)
-        pm_form.addRow(BodyLabel("景戳详细信息", self), self.jing_info_edit)
-        pm_layout.addLayout(pm_form)
-        self.save_pm_btn = PrimaryPushButton(FIF.SAVE, "保存跑戳记录", self)
-        pm_layout.addWidget(self.save_pm_btn)
-        detail_layout.addWidget(self.postmark_card)
-
-        self.image_card = CardWidget(self)
-        img_layout = QVBoxLayout(self.image_card)
-        img_layout.setContentsMargins(16, 12, 16, 14)
-        img_layout.setSpacing(8)
-        img_header = QHBoxLayout()
-        img_header.addWidget(StrongBodyLabel("戳记图片", self))
-        img_header.addStretch(1)
-        self.image_count_label = CaptionLabel("", self)
-        img_header.addWidget(self.image_count_label)
-        img_layout.addLayout(img_header)
-        self.image_list = QListWidget(self)
-        self.image_list.setViewMode(QListWidget.ViewMode.IconMode)
-        self.image_list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.image_list.setMovement(QListWidget.Movement.Static)
-        self.image_list.setIconSize(QSize(104, 104))
-        self.image_list.setGridSize(QSize(120, 146))
-        self.image_list.setSpacing(4)
-        self.image_list.setWordWrap(True)
-        self.image_list.setMinimumHeight(320)
-        self.image_list.itemDoubleClicked.connect(self.view_image)
-        img_layout.addWidget(self.image_list)
-        img_buttons = QHBoxLayout()
-        self.upload_img_btn = PushButton(FIF.ADD, "上传图片", self)
-        self.del_img_btn = PushButton(FIF.DELETE, "删除选中图片", self)
-        img_buttons.addWidget(self.upload_img_btn)
-        img_buttons.addWidget(self.del_img_btn)
-        img_buttons.addStretch(1)
-        img_layout.addLayout(img_buttons)
-        detail_layout.addWidget(self.image_card)
-        detail_layout.addStretch(1)
-        right.setWidget(detail)
-        detail.setAutoFillBackground(False)
-        detail.setStyleSheet("QWidget#detailPanel { background: transparent; }")
-
-        splitter.addWidget(left)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        splitter.setSizes([880, 520])
+        # 详情侧栏
+        detail_scroll = QScrollArea()
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        detail_scroll.setStyleSheet("QScrollArea{background: transparent; border: none;}")
+        detail_scroll.setMinimumWidth(360)
+        detail_scroll.setMaximumWidth(420)
+        self.detail_container = QWidget()
+        self.detail_container.setStyleSheet("background: transparent;")
+        self.detail_layout = QVBoxLayout(self.detail_container)
+        self.detail_layout.setContentsMargins(0, 0, 0, 0)
+        self.detail_layout.setSpacing(12)
+        detail_scroll.setWidget(self.detail_container)
+        splitter.addWidget(detail_scroll)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
         root.addWidget(splitter, 1)
 
-        self.import_btn.clicked.connect(self.open_import_dialog)
-        self.add_btn.clicked.connect(self.add_post_office)
-        self.del_btn.clicked.connect(self.delete_post_office)
-        self.refresh_btn.clicked.connect(self.refresh_table)
-        self.prev_btn.clicked.connect(self.prev_page)
-        self.next_btn.clicked.connect(self.next_page)
-        self.save_info_btn.clicked.connect(self.save_post_info)
-        self.save_pm_btn.clicked.connect(self.save_postmark)
-        self.upload_img_btn.clicked.connect(self.upload_image)
-        self.del_img_btn.clicked.connect(self.delete_image)
-        self.download_btn.clicked.connect(self.download_from_official)
-        self.set_detail_enabled(False)
-        self.prev_btn.setEnabled(False)
-        self.next_btn.setEnabled(False)
-        self.del_btn.setEnabled(False)
+        self._build_detail_empty()
+        self._reload_filters()
+        self.connect_filter_signals()
+        QTimer.singleShot(0, self.refresh)
 
-    # ---------------- 数据加载 ----------------
-    def _conn(self):
-        return connect(self.db_path)
+    STATUS_OPTIONS = [
+        ("全部状态", ""), ("全集（日戳+景戳）", "done"), ("部分完成", "partial"), ("未集", "todo"),
+        ("日戳已集", "ri_done"), ("日戳未集", "ri_todo"), ("景戳已集", "jing_done"),
+        ("景戳未集", "jing_todo"),
+    ]
+    SORT_OPTIONS = ["id", "region", "name", "updated"]
 
-    def reload_filters(self):
-        conn = self._conn()
+    # ------------------------------------------------------------ 筛选
+    def _reload_filters(self) -> None:
+        conn = self.ctx.connect()
         try:
             provinces = repo.list_provinces(conn)
-            self.province_combo.blockSignals(True)
-            self.province_combo.clear()
-            self.province_combo.addItem("全部", userData="")
-            for value in provinces:
-                self.province_combo.addItem(value, userData=value)
-            index = self.province_combo.findData(self.filter_province)
-            self.province_combo.setCurrentIndex(index if index >= 0 else 0)
-            if self.province_combo.currentIndex() == 0:
-                self.filter_province = ""
-            self.province_combo.blockSignals(False)
-
-            cities = repo.list_cities(conn, self.filter_province)
-            self.city_combo.blockSignals(True)
-            self.city_combo.clear()
-            self.city_combo.addItem("全部", userData="")
-            for value in cities:
-                self.city_combo.addItem(value, userData=value)
-            index = self.city_combo.findData(self.filter_city)
-            self.city_combo.setCurrentIndex(index if index >= 0 else 0)
-            if self.city_combo.currentIndex() == 0:
-                self.filter_city = ""
-            self.city_combo.blockSignals(False)
-
-            counties = repo.list_counties(conn, self.filter_province, self.filter_city)
-            self.county_combo.blockSignals(True)
-            self.county_combo.clear()
-            self.county_combo.addItem("全部", userData="")
-            for value in counties:
-                self.county_combo.addItem(value, userData=value)
-            index = self.county_combo.findData(self.filter_county)
-            self.county_combo.setCurrentIndex(index if index >= 0 else 0)
-            if self.county_combo.currentIndex() == 0:
-                self.filter_county = ""
-            self.county_combo.blockSignals(False)
         finally:
             conn.close()
+        current_province = self.province_combo.currentText()
+        self.province_combo.blockSignals(True)
+        self.province_combo.clear()
+        self.province_combo.addItem("全部省份")
+        self.province_combo.addItems(provinces)
+        if current_province and current_province in provinces:
+            self.province_combo.setCurrentText(current_province)
+        self.province_combo.blockSignals(False)
+        self._reload_cities()
 
-    def load_page(self):
-        conn = self._conn()
+    def _reload_cities(self) -> None:
+        province = self._province()
+        conn = self.ctx.connect()
         try:
-            total = repo.count_offices(conn, self.search_text, self.filter_province,
-                                       self.filter_city, self.filter_county)
-            self.total_records = total
-            total_pages = max(1, math.ceil(total / self.page_size))
-            self.current_page = min(self.current_page, total_pages - 1)
-            offset = self.current_page * self.page_size
-            rows = repo.list_offices(conn, self.search_text, self.filter_province,
-                                     self.filter_city, self.filter_county, self.page_size, offset)
-            counts = repo.database_counts(conn)
-            postmark = repo.postmark_counts(conn)
+            cities = repo.list_cities(conn, province)
         finally:
             conn.close()
+        current = self.city_combo.currentText()
+        self.city_combo.blockSignals(True)
+        self.city_combo.clear()
+        self.city_combo.addItem("全部城市")
+        self.city_combo.addItems(cities)
+        if current and current in cities:
+            self.city_combo.setCurrentText(current)
+        self.city_combo.blockSignals(False)
+        self._reload_counties()
 
-        self.table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            status, kind = repo.status_text(row["Status_ri"], row["Status_jing"])
-            values = [
-                row["ID"], row["Province"], row["City"], row["County"], row["Sitename"],
-                row["SiteSuffix"], row["ZipCode"], row["Address"], row["Jinrong"],
-                row["Phone"], row["Time"], status,
-            ]
-            for j, value in enumerate(values):
-                item = QTableWidgetItem("" if value is None else str(value))
-                if j == 11:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                else:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                item.setToolTip(item.text())
-                paint_status_item(item, kind)
-                self.table.setItem(i, j, item)
-
-        self.prev_btn.setEnabled(self.current_page > 0)
-        self.next_btn.setEnabled(self.current_page + 1 < total_pages)
-        self.page_label.setText(f"第 {self.current_page + 1} / {total_pages} 页 · 共 {total} 条")
-        self.total_label.setText(f"共 {total} 个网点")
-        self.header.set_subtitle(
-            f"共 {counts['offices']} 个网点 · 日戳已集 {postmark['ri_done']} · "
-            f"景戳已集 {postmark['jing_done']} · 戳图 {counts['images']} 张"
-        )
-        self.del_btn.setEnabled(self.current_post_id is not None)
-
-        if self.current_post_id is not None:
-            self.select_row_by_id(self.current_post_id, load=False)
-        self.table.scrollToTop()
-
-    def refresh_table(self):
-        self.current_page = 0
-        self.current_post_id = None
-        self.reload_filters()
-        self.load_page()
-        self.clear_detail()
-        self.set_detail_enabled(False)
-
-    def reload_keep_selection(self, office_id: int):
-        self.reload_filters()
-        self.load_page()
-        self.select_row_by_id(office_id, load=False)
-        self.load_detail(office_id)
-        self.set_detail_enabled(True)
-
-    def select_row_by_id(self, office_id: int, load: bool = True) -> bool:
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row, 0)
-            if item and item.text() == str(office_id):
-                self.table.selectRow(row)
-                if load:
-                    self.on_cell_clicked(row, 0)
-                return True
-        return False
-
-    # ---------------- 筛选与分页 ----------------
-    def on_search_changed(self, text: str):
-        self.search_text = text.strip()
-        self.current_page = 0
-        self.current_post_id = None
-        self.set_detail_enabled(False)
-        self.load_page()
-
-    def on_province_changed(self, _index: int):
-        self.filter_province = self.province_combo.currentData() or ""
-        self.filter_city = ""
-        self.filter_county = ""
-        self.current_page = 0
-        self.current_post_id = None
-        self.set_detail_enabled(False)
-        self.reload_filters()
-        self.load_page()
-
-    def on_city_changed(self, _index: int):
-        self.filter_city = self.city_combo.currentData() or ""
-        self.filter_county = ""
-        self.current_page = 0
-        self.current_post_id = None
-        self.set_detail_enabled(False)
-        self.reload_filters()
-        self.load_page()
-
-    def on_county_changed(self, _index: int):
-        self.filter_county = self.county_combo.currentData() or ""
-        self.current_page = 0
-        self.current_post_id = None
-        self.set_detail_enabled(False)
-        self.load_page()
-
-    def reset_filters(self):
-        self.search_edit.blockSignals(True)
-        self.search_edit.clear()
-        self.search_edit.blockSignals(False)
-        self.search_text = ""
-        self.filter_province = ""
-        self.filter_city = ""
-        self.filter_county = ""
-        self.current_page = 0
-        self.current_post_id = None
-        self.reload_filters()
-        self.load_page()
-        self.clear_detail()
-        self.set_detail_enabled(False)
-
-    def change_page_size(self, _index: int = 0):
-        self.page_size = int(self.page_size_combo.currentText() or 20)
-        self.settings["page_size"] = self.page_size
-        self.current_page = 0
-        self.load_page()
-
-    def prev_page(self):
-        if self.current_page > 0:
-            self.current_page -= 1
-            self.current_post_id = None
-            self.set_detail_enabled(False)
-            self.load_page()
-
-    def next_page(self):
-        total_pages = max(1, math.ceil(self.total_records / self.page_size))
-        if self.current_page + 1 < total_pages:
-            self.current_page += 1
-            self.current_post_id = None
-            self.set_detail_enabled(False)
-            self.load_page()
-
-    # ---------------- 详情 ----------------
-    def on_cell_clicked(self, row: int, _col: int):
-        item = self.table.item(row, 0)
-        if not item:
-            return
+    def _reload_counties(self) -> None:
+        conn = self.ctx.connect()
         try:
-            office_id = int(item.text())
-        except ValueError:
-            return
-        self.current_post_id = office_id
-        self.load_detail(office_id)
-        self.set_detail_enabled(True)
-
-    def load_detail(self, office_id: int):
-        conn = self._conn()
-        try:
-            office = repo.get_office(conn, office_id)
-            if not office:
-                return
-            postmark = repo.ensure_postmark(conn, office_id)
-            images = repo.list_images(conn, office_id)
+            counties = repo.list_counties(conn, self._province(), self._city())
         finally:
             conn.close()
+        current = self.county_combo.currentText()
+        self.county_combo.blockSignals(True)
+        self.county_combo.clear()
+        self.county_combo.addItem("全部区县")
+        self.county_combo.addItems(counties)
+        if current and current in counties:
+            self.county_combo.setCurrentText(current)
+        self.county_combo.blockSignals(False)
 
-        self.edit_province.setText(office["Province"] or "")
-        self.edit_city.setText(office["City"] or "")
-        self.edit_county.setText(office["County"] or "")
-        self.edit_sitename.setText(office["Sitename"] or "")
-        self.edit_suffix.setText(office["SiteSuffix"] or "")
-        self.edit_zip.setText(office["ZipCode"] or "")
-        self.edit_address.setText(office["Address"] or "")
-        self.edit_jinrong.setCurrentIndex(max(0, self.edit_jinrong.findText(office["Jinrong"] or "否")))
-        self.edit_phone.setText(office["Phone"] or "")
-        self.edit_time.setText(office["Time"] or "")
-        self.updated_label.setText(f"更新于 {office['Update_time'] or '-'}")
+    def _province(self) -> str:
+        text = self.province_combo.currentText()
+        return "" if text in ("", "全部省份") else text
 
-        self.status_ri_combo.setCurrentIndex(max(0, int(postmark["Status_ri"] or 0)))
-        self.status_jing_combo.setCurrentIndex(max(0, int(postmark["Status_jing"] or 0)))
-        self.note_edit.setPlainText(postmark["Note"] or "")
-        self.jing_info_edit.setPlainText(postmark["JingInformation"] or "")
+    def _city(self) -> str:
+        text = self.city_combo.currentText()
+        return "" if text in ("", "全部城市") else text
 
-        self.image_info = {
-            "province": office["Province"], "city": office["City"],
-            "county": office["County"], "sitename": office["Sitename"],
-        }
-        self.load_images(images)
+    def _county(self) -> str:
+        text = self.county_combo.currentText()
+        return "" if text in ("", "全部区县") else text
 
-    def load_images(self, images):
-        self.image_list.clear()
-        for row in images:
-            pixmap = QPixmap()
-            pixmap.loadFromData(row["img"])
-            if pixmap.isNull():
-                continue
-            item = QListWidgetItem(QIcon(pixmap.scaled(
-                104, 104, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation)), f"图片 {row['ID']}")
-            item.setData(Qt.ItemDataRole.UserRole, row["ID"])
-            item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
-            self.image_list.addItem(item)
-        self.image_count_label.setText(f"{len(images)} 张")
+    def _status(self) -> str:
+        index = self.status_combo.currentIndex()
+        if 0 <= index < len(self.STATUS_OPTIONS):
+            return self.STATUS_OPTIONS[index][1]
+        return ""
 
-    def set_detail_enabled(self, enabled: bool):
-        for widget in [
-            self.edit_province, self.edit_city, self.edit_county, self.edit_sitename,
-            self.edit_suffix, self.edit_zip, self.edit_address, self.edit_jinrong,
-            self.edit_phone, self.edit_time, self.status_ri_combo, self.status_jing_combo,
-            self.note_edit, self.jing_info_edit, self.image_list,
-        ]:
-            widget.setEnabled(enabled)
-        for button in [
-            self.save_info_btn, self.download_btn, self.save_pm_btn,
-            self.upload_img_btn, self.del_img_btn,
-        ]:
-            button.setEnabled(enabled)
-        self.del_btn.setEnabled(enabled)
+    def _sort(self) -> str:
+        return self.SORT_OPTIONS[max(0, self.sort_combo.currentIndex())]
 
-    def clear_detail(self):
-        for widget in [self.edit_province, self.edit_city, self.edit_county,
-                       self.edit_sitename, self.edit_suffix, self.edit_zip,
-                       self.edit_address, self.edit_phone, self.edit_time]:
+    def _reset_filters(self) -> None:
+        for widget in (self.search_edit,):
+            widget.blockSignals(True)
             widget.clear()
-        self.edit_jinrong.setCurrentIndex(1)
-        self.status_ri_combo.setCurrentIndex(0)
-        self.status_jing_combo.setCurrentIndex(0)
-        self.note_edit.clear()
-        self.jing_info_edit.clear()
-        self.image_list.clear()
-        self.image_count_label.setText("")
-        self.updated_label.setText("")
-        self.image_info = {}
+            widget.blockSignals(False)
+        self.status_combo.setCurrentIndex(0)
+        self.sort_combo.setCurrentIndex(0)
+        self.fav_check.setChecked(False)
+        self.province_combo.blockSignals(True)
+        self.province_combo.setCurrentIndex(0)
+        self.province_combo.blockSignals(False)
+        self._reload_cities()
+        self._reset_and_query()
 
-    # ---------------- 增删改 ----------------
-    def add_post_office(self):
-        dialog = AddOfficeDialog(self)
-        if dialog.exec() != dialog.DialogCode.Accepted:
-            return
-        province, city, county, sitename = dialog.values()
-        if not sitename:
-            toast(self, "warning", "网点名称不能为空")
-            return
-        conn = self._conn()
+    def _reset_and_query(self) -> None:
+        self.offset = 0
+        self.refresh()
+
+    def _turn_page(self, delta: int) -> None:
+        new_offset = self.offset + delta * self.page_size
+        if 0 <= new_offset < max(self.total, 1):
+            self.offset = new_offset
+            self.refresh()
+
+    def connect_filter_signals(self) -> None:
+        self.province_combo.currentIndexChanged.connect(self._on_province_changed)
+        self.city_combo.currentIndexChanged.connect(self._on_city_changed)
+        self.county_combo.currentIndexChanged.connect(self._reset_and_query)
+        self.status_combo.currentIndexChanged.connect(self._reset_and_query)
+        self.sort_combo.currentIndexChanged.connect(self._reset_and_query)
+        self.fav_check.stateChanged.connect(self._reset_and_query)
+
+    def _on_province_changed(self) -> None:
+        self._reload_cities()
+        self._reset_and_query()
+
+    def _on_city_changed(self) -> None:
+        self._reload_counties()
+        self._reset_and_query()
+
+    # ------------------------------------------------------------ 查询与表格
+    def refresh(self) -> None:
+        conn = self.ctx.connect()
         try:
-            new_id = repo.add_office(conn, province, city, county, sitename)
-            total = repo.count_offices(conn)
+            total = repo.count_offices(conn, self.search_edit.text(), self._province(), self._city(),
+                                       self._county(), self._status(), self.fav_check.isChecked())
+            max_page = max(1, (total + self.page_size - 1) // self.page_size)
+            if self.offset >= total and total > 0:
+                self.offset = (max_page - 1) * self.page_size
+            rows = repo.list_offices(conn, self.search_edit.text(), self._province(), self._city(),
+                                     self._county(), self.page_size, self.offset, self._status(),
+                                     self.fav_check.isChecked(), self._sort())
         finally:
             conn.close()
-        self.search_text = ""
-        self.search_edit.blockSignals(True)
-        self.search_edit.clear()
-        self.search_edit.blockSignals(False)
-        self.filter_province = self.filter_city = self.filter_county = ""
-        self.current_page = max(0, (total - 1) // self.page_size)
-        self.current_post_id = new_id
-        self.reload_filters()
-        self.load_page()
-        self.load_detail(new_id)
-        self.set_detail_enabled(True)
-        toast(self, "success", "新增成功", f"已新增网点 ID={new_id}")
-        self.refresh_related()
+        self.total = total
+        self._rows = list(rows)
+        self._loading = True
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(rows))
+        star_color = theme.palette()["amber"]
+        fav_color = theme.palette()["primary"]
+        for row_index, row in enumerate(rows):
+            ri, jing = row["Status_ri"] or 0, row["Status_jing"] or 0
+            status, kind = repo.status_text(ri, jing)
+            coords_ok = row["Latitude"] is not None and row["Longitude"] is not None
+            values = [
+                "★" if row["Favorite"] else "☆",
+                row["Province"] or "", row["City"] or "", row["County"] or "",
+                row["Sitename"] or "", row["ZipCode"] or "", row["Address"] or "",
+                "已集" if ri == 1 else "未集",
+                {0: "未集", 1: "已集", 2: "无景戳"}.get(jing, "未集"),
+                "已定位" if coords_ok else "—",
+            ]
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(str(text))
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, row["ID"])
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    item.setForeground(QColor(star_color if row["Favorite"] else theme.palette()["muted"]))
+                if col in (7, 8):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if (col == 7 and ri == 1) or (col == 8 and jing == 1):
+                        item.setForeground(QColor(theme.palette()["green"]))
+                    elif (col == 7 and ri == 0) or (col == 8 and jing == 0):
+                        item.setForeground(QColor(theme.palette()["red"]))
+                    else:
+                        item.setForeground(QColor(theme.palette()["muted"]))
+                if col == 9:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    item.setForeground(QColor(theme.palette()["primary"] if coords_ok else theme.palette()["muted"]))
+                if col == 4:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self.table.setItem(row_index, col, item)
+        self._loading = False
+        max_page = max(1, (total + self.page_size - 1) // self.page_size)
+        current_page = self.offset // self.page_size + 1
+        self.count_label.setText(f"共 {total:,} 条 · 每页 {self.page_size} 条 · 已选筛选 {self._status() or '全部'}")
+        self.page_label.setText(f"第 {current_page} / {max_page} 页")
+        self.prev_btn.setEnabled(self.offset > 0)
+        self.next_btn.setEnabled(self.offset + self.page_size < total)
+        if self.current_id is not None:
+            for row_index, row in enumerate(rows):
+                if row["ID"] == self.current_id:
+                    self.table.selectRow(row_index)
+                    break
+        self._render_detail()
 
-    def delete_post_office(self):
-        if self.current_post_id is None:
-            toast(self, "warning", "请先选中要删除的邮局")
+    def _on_cell_clicked(self, row: int, col: int) -> None:
+        if col != 0 or row < 0 or row >= len(self._rows):
             return
-        if not ask(self, "确认删除", "删除邮局将同时隐藏其跑戳记录和所有图片，确定继续吗？",
-                   "删除", "取消"):
-            return
-        office_id = self.current_post_id
-        conn = self._conn()
+        office_id = self._rows[row]["ID"]
+        conn = self.ctx.connect()
         try:
-            repo.delete_office(conn, office_id)
+            new_state = repo.set_favorite(conn, office_id)
         finally:
             conn.close()
-        self.current_post_id = None
-        self.reload_filters()
-        self.load_page()
-        self.clear_detail()
-        self.set_detail_enabled(False)
-        toast(self, "success", "已删除", "该网点及其记录已标记为删除，可通过同步传播到其他设备")
-        self.refresh_related()
+        widgets.toast(self, "success", "已加入想去清单" if new_state else "已移出想去清单")
+        self.refresh()
+        self._render_detail()
+        self.ctx.notify_data_changed()
 
-    def save_post_info(self):
-        if self.current_post_id is None:
+    def _on_selection(self) -> None:
+        if self._loading:
             return
-        values = [
-            self.edit_province.text(), self.edit_city.text(), self.edit_county.text(),
-            self.edit_sitename.text(), self.edit_suffix.text(), self.edit_zip.text(),
-            self.edit_address.text(), self.edit_jinrong.currentText(),
-            self.edit_phone.text(), self.edit_time.text(),
-        ]
-        conn = self._conn()
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            self.current_id = None
+            self._render_detail()
+            return
+        index = rows[0].row()
+        if 0 <= index < len(self._rows):
+            self.current_id = self._rows[index]["ID"]
+            self._render_detail()
+
+    # ------------------------------------------------------------ 详情
+    def _clear_detail(self) -> None:
+        while self.detail_layout.count():
+            item = self.detail_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
+    def _build_detail_empty(self) -> None:
+        self._clear_detail()
+        empty = EmptyState(FluentIcon.DOCUMENT, "选择一个网点", "在左侧列表中点击任意网点，即可查看资料、记录跑戳与上传戳图。")
+        empty.setMinimumHeight(320)
+        self.detail_layout.addWidget(empty)
+        self.detail_layout.addStretch(1)
+
+    def _render_detail(self) -> None:
+        if self.current_id is None:
+            self._build_detail_empty()
+            return
+        conn = self.ctx.connect()
         try:
-            repo.save_office(conn, self.current_post_id, values)
+            office = repo.get_office(conn, self.current_id)
+            images = repo.list_images(conn, self.current_id) if office else []
         finally:
             conn.close()
-        office_id = self.current_post_id
-        self.load_page()
-        self.load_detail(office_id)
-        self.set_detail_enabled(True)
-        toast(self, "success", "保存成功", "邮局信息已更新")
-        self.refresh_related()
-
-    def save_postmark(self):
-        if self.current_post_id is None:
+        if not office:
+            self.current_id = None
+            self._build_detail_empty()
             return
-        conn = self._conn()
+        self._images = [(row["ID"], bytes(row["img"])) for row in images if row["img"] is not None]
+        self._clear_detail()
+        ri, jing = office["Status_ri"] or 0, office["Status_jing"] or 0
+        status, kind = repo.status_text(ri, jing)
+
+        card = SurfaceCard(padding=16)
+        title_row = QHBoxLayout()
+        name_label = StrongBodyLabel(office["Sitename"] or "未命名网点")
+        name_label.setWordWrap(True)
+        font = name_label.font()
+        font.setPixelSize(18)
+        font.setBold(True)
+        name_label.setFont(font)
+        title_row.addWidget(name_label, 1)
+        fav_btn = TransparentToolButton(FluentIcon.HEART)
+        fav_btn.setToolTip("取消想去" if office["Favorite"] else "加入想去清单")
+        if office["Favorite"]:
+            fav_btn.setStyleSheet(f"color: {theme.palette()['amber']};")
+        fav_btn.clicked.connect(self._toggle_favorite)
+        title_row.addWidget(fav_btn)
+        card.body.addLayout(title_row)
+        region = " · ".join(x for x in (office["Province"], office["City"], office["County"]) if x)
+        card.body.addWidget(CaptionLabel(region))
+        pill_row = QHBoxLayout()
+        pill_row.addWidget(PillLabel(status, kind))
+        if office["Favorite"]:
+            pill_row.addWidget(PillLabel("想去", "amber"))
+        if office["SiteSuffix"]:
+            pill_row.addWidget(PillLabel(office["SiteSuffix"], "red"))
+        pill_row.addStretch(1)
+        card.body.addLayout(pill_row)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+        for label, value in (("邮编", office["ZipCode"]), ("金融业务", office["Jinrong"]),
+                             ("电话", office["Phone"]), ("营业时间", office["Time"]),
+                             ("地址", office["Address"])):
+            value_label = BodyLabel(str(value or "—"))
+            value_label.setWordWrap(True)
+            value_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            form.addRow(CaptionLabel(label), value_label)
+        card.body.addLayout(form)
+
+        # 定位
+        has_geo = office["Latitude"] is not None and office["Longitude"] is not None
+        geo_label = CaptionLabel(
+            f"坐标 {office['Longitude']:.5f}, {office['Latitude']:.5f} · {precision_label(office['GeoPrecision'])}"
+            if has_geo else "尚未定位（可在邮戳地图中一键定位）"
+        )
+        card.body.addWidget(geo_label)
+        geo_row = QHBoxLayout()
+        geo_row.setSpacing(6)
+        map_btn = PushButton("地图查看")
+        map_btn.setEnabled(has_geo)
+        map_btn.clicked.connect(lambda: self._open_in_map(office["ID"]))
+        amap_btn = PushButton("高德打开")
+        amap_btn.setEnabled(has_geo)
+        amap_btn.clicked.connect(lambda: self._open_amap(office))
+        clear_geo_btn = PushButton("清除定位")
+        clear_geo_btn.setEnabled(has_geo)
+        clear_geo_btn.clicked.connect(self._clear_geo)
+        geo_row.addWidget(map_btn)
+        geo_row.addWidget(amap_btn)
+        geo_row.addWidget(clear_geo_btn)
+        geo_row.addStretch(1)
+        card.body.addLayout(geo_row)
+
+        action_row = QHBoxLayout()
+        edit_btn = PushButton(FluentIcon.EDIT, "编辑资料")
+        edit_btn.clicked.connect(self._edit_office)
+        delete_btn = PushButton(FluentIcon.DELETE, "删除")
+        delete_btn.clicked.connect(self._delete_office)
+        action_row.addWidget(edit_btn)
+        action_row.addWidget(delete_btn)
+        action_row.addStretch(1)
+        card.body.addLayout(action_row)
+        self.detail_layout.addWidget(card)
+
+        # 跑戳记录
+        pm_card = SurfaceCard(padding=16)
+        pm_card.body.addWidget(card_title("跑戳记录"))
+        ri_switch = SwitchButton()
+        ri_switch.setOnText("已收集")
+        ri_switch.setOffText("未收集")
+        ri_switch.setChecked(ri == 1)
+        ri_row = QHBoxLayout()
+        ri_row.addWidget(BodyLabel("日戳"))
+        ri_row.addStretch(1)
+        ri_row.addWidget(ri_switch)
+        pm_card.body.addLayout(ri_row)
+        jing_combo = ComboBox()
+        jing_combo.addItems(["未收集", "已收集", "本局无景戳"])
+        jing_combo.setCurrentIndex({0: 0, 1: 1, 2: 2}.get(jing, 0))
+        jing_row = QHBoxLayout()
+        jing_row.addWidget(BodyLabel("风景戳"))
+        jing_row.addStretch(1)
+        jing_row.addWidget(jing_combo)
+        pm_card.body.addLayout(jing_row)
+        note_edit = LineEdit()
+        note_edit.setPlaceholderText("备注（如：跑戳日期、戳况）")
+        note_edit.setText(office["Note"] or "")
+        pm_card.body.addWidget(note_edit)
+        jing_edit = LineEdit()
+        jing_edit.setPlaceholderText("景戳信息（可选）")
+        jing_edit.setText(office["JingInformation"] or "")
+        pm_card.body.addWidget(jing_edit)
+        save_btn = PrimaryPushButton(FluentIcon.SAVE, "保存跑戳记录")
+        save_btn.clicked.connect(lambda: self._save_postmark(ri_switch, jing_combo, note_edit, jing_edit))
+        pm_card.body.addWidget(save_btn)
+        self.detail_layout.addWidget(pm_card)
+
+        # 戳图
+        img_card = SurfaceCard(padding=16)
+        img_head = QHBoxLayout()
+        img_head.addWidget(card_title(f"戳卡图片（{len(self._images)}）"))
+        img_head.addStretch(1)
+        add_img_btn = PushButton(FluentIcon.ADD, "添加")
+        add_img_btn.clicked.connect(self._add_images)
+        img_head.addWidget(add_img_btn)
+        img_card.body.addLayout(img_head)
+        if not self._images:
+            img_card.body.addWidget(CaptionLabel("还没有戳图，点击「添加」上传清晰戳卡，支持多选。"))
+        else:
+            grid = QHBoxLayout()
+            grid.setSpacing(8)
+            for idx, (image_id, data) in enumerate(self._images[:4]):
+                pixmap = QPixmap()
+                pixmap.loadFromData(data)
+                thumb = ClickableLabel()
+                thumb.setFixedSize(68, 68)
+                thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                thumb.setStyleSheet(f"border: 1px solid {theme.palette()['border']}; border-radius: 8px; background: {theme.palette()['surface_alt']};")
+                if not pixmap.isNull():
+                    thumb.setPixmap(pixmap.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio,
+                                                  Qt.TransformationMode.SmoothTransformation))
+                thumb.setToolTip("点击查看大图 · 右键删除")
+                thumb.clicked.connect(lambda i=idx: self._open_viewer(i))
+                thumb.rightClicked.connect(lambda i=image_id: self._delete_image(i))
+                grid.addWidget(thumb)
+            if len(self._images) > 4:
+                more = CaptionLabel(f"+{len(self._images) - 4}")
+                grid.addWidget(more)
+            grid.addStretch(1)
+            img_card.body.addLayout(grid)
+        self.detail_layout.addWidget(img_card)
+        self.detail_layout.addStretch(1)
+
+    def _toggle_favorite(self) -> None:
+        if self.current_id is None:
+            return
+        conn = self.ctx.connect()
+        try:
+            state = repo.set_favorite(conn, self.current_id)
+        finally:
+            conn.close()
+        widgets.toast(self, "success", "已加入想去清单" if state else "已移出想去清单")
+        self.refresh()
+        self.ctx.notify_data_changed()
+
+    def _save_postmark(self, ri_switch, jing_combo, note_edit, jing_edit) -> None:
+        if self.current_id is None:
+            return
+        conn = self.ctx.connect()
         try:
             repo.save_postmark(
-                conn, self.current_post_id,
-                self.status_ri_combo.currentIndex(),
-                self.note_edit.toPlainText(),
-                self.status_jing_combo.currentIndex(),
-                self.jing_info_edit.toPlainText(),
+                conn, self.current_id, 1 if ri_switch.isChecked() else 0, note_edit.text().strip(),
+                int(jing_combo.currentIndex()), jing_edit.text().strip(),
             )
+            self.ctx.log("edit", f"更新跑戳记录：{self._rows_name()}")
         finally:
             conn.close()
-        self.load_page()
-        toast(self, "success", "保存成功", "跑戳记录已保存")
-        self.refresh_related()
+        widgets.toast(self, "success", "跑戳记录已保存")
+        self.refresh()
+        self.ctx.notify_data_changed()
 
-    def upload_image(self):
-        if self.current_post_id is None:
-            toast(self, "warning", "请先选择一个邮局")
+    def _rows_name(self) -> str:
+        for row in self._rows:
+            if row["ID"] == self.current_id:
+                return f"{row['Province'] or ''} {row['County'] or ''} {row['Sitename'] or ''}".strip()
+        return f"网点 #{self.current_id}"
+
+    def _add_images(self) -> None:
+        if self.current_id is None:
             return
-        paths, _ = QFileDialog.getOpenFileNames(self, "选择图片", "", "图片 (*.png *.jpg *.jpeg)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择戳卡图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
         if not paths:
             return
-        conn = self._conn()
+        added = 0
+        conn = self.ctx.connect()
         try:
-            added = 0
             for path in paths:
-                ext = path.lower()
-                if not ext.endswith((".png", ".jpg", ".jpeg")):
-                    toast(self, "warning", "已跳过不支持的格式", path)
+                try:
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                    normalized = self._normalize_image(data)
+                    if normalized:
+                        repo.add_image(conn, self.current_id, normalized)
+                        added += 1
+                except Exception:
                     continue
-                with open(path, "rb") as fh:
-                    repo.add_image(conn, self.current_post_id, fh.read())
-                added += 1
-            images = repo.list_images(conn, self.current_post_id)
+            if added:
+                self.ctx.log("edit", f"添加戳图 {added} 张：{self._rows_name()}")
         finally:
             conn.close()
-        self.load_images(images)
-        self.load_page()
-        toast(self, "success", "上传完成", f"新增 {added} 张图片")
-        self.refresh_related()
+        if added:
+            widgets.toast(self, "success", f"已添加 {added} 张戳图")
+            self.refresh()
+            self.ctx.notify_data_changed()
+        else:
+            widgets.toast(self, "warning", "未能读取所选图片")
 
-    def delete_image(self):
-        item = self.image_list.currentItem()
-        if not item:
-            toast(self, "warning", "请先选中一张图片")
+    @staticmethod
+    def _normalize_image(data: bytes) -> bytes | None:
+        try:
+            from PIL import Image
+            image = Image.open(io.BytesIO(data))
+            image.load()
+            image.thumbnail((1600, 1600))
+            if image.mode in ("RGBA", "LA", "P"):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[-1])
+                image = background
+            elif image.mode != "RGB":
+                image = image.convert("RGB")
+            out = io.BytesIO()
+            image.save(out, format="JPEG", quality=86, optimize=True)
+            result = out.getvalue()
+            return result if len(result) <= 8 * 1024 * 1024 else None
+        except Exception:
+            return data if len(data) <= 8 * 1024 * 1024 else None
+
+    def _open_viewer(self, index: int) -> None:
+        if not self._images:
             return
-        image_id = item.data(Qt.ItemDataRole.UserRole)
-        if not ask(self, "确认删除", "确定要删除这张图片吗？", "删除", "取消"):
+        payload = [(data, f"{self._rows_name()} · 戳图 {i + 1}") for i, (_, data) in enumerate(self._images)]
+        dialog = ImageViewerDialog(payload, index, self)
+        dialog.exec()
+
+    def _open_viewer_for_row(self, row: int) -> None:
+        if row < 0 or row >= len(self._rows):
             return
-        conn = self._conn()
+        office_id = self._rows[row]["ID"]
+        if self.current_id != office_id:
+            self.current_id = office_id
+            self._render_detail()
+        if self._images:
+            self._open_viewer(0)
+
+    def _delete_image(self, image_id: int) -> None:
+        if not widgets.confirm(self, "删除戳图", "确定删除这张戳图吗？删除会同步到其他设备。", "删除", "取消"):
+            return
+        conn = self.ctx.connect()
         try:
             repo.delete_image(conn, image_id)
-            images = repo.list_images(conn, self.current_post_id)
         finally:
             conn.close()
-        self.load_images(images)
-        self.load_page()
-        toast(self, "success", "已删除", "图片已从当前设备移除")
-        self.refresh_related()
+        widgets.toast(self, "success", "戳图已删除")
+        self.refresh()
+        self.ctx.notify_data_changed()
 
-    def view_image(self, item):
-        image_id = item.data(Qt.ItemDataRole.UserRole)
-        conn = self._conn()
+    def _open_in_map(self, office_id: int) -> None:
+        self.ctx.navigate("map")
+        if self.ctx.main_window is not None:
+            page = self.ctx.main_window.pages.get("map")
+            if page is not None:
+                page.focus_office(office_id)
+
+    def _open_amap(self, office) -> None:
+        if office["Latitude"] is None or office["Longitude"] is None:
+            return
+        url = geo.amap_marker_url(office["Longitude"], office["Latitude"],
+                                  f"{office['Sitename'] or ''}（{office['County'] or ''}）")
+        QDesktopServices.openUrl(url)
+
+    def _clear_geo(self) -> None:
+        if self.current_id is None:
+            return
+        conn = self.ctx.connect()
         try:
-            row = repo.get_image(conn, image_id)
+            repo.clear_office_geo(conn, self.current_id)
         finally:
             conn.close()
-        if not row or row["img"] is None:
+        widgets.toast(self, "info", "已清除该网点的定位")
+        self.refresh()
+        self.ctx.notify_data_changed()
+
+    def _edit_office(self) -> None:
+        if self.current_id is None:
             return
-        pixmap = QPixmap()
-        pixmap.loadFromData(row["img"])
-        ImageViewer(pixmap, self.image_info, self).exec()
-
-    # ---------------- 官网 ----------------
-    def open_import_dialog(self):
-        ImportWebDialog(self.db_path, self).exec()
-
-    def download_from_official(self):
-        if self.current_post_id is None:
-            toast(self, "warning", "请先选择一个邮局")
+        conn = self.ctx.connect()
+        try:
+            office = repo.get_office(conn, self.current_id)
+        finally:
+            conn.close()
+        if not office:
             return
-        province = self.edit_province.text().strip()
-        city = self.edit_city.text().strip()
-        county = self.edit_county.text().strip()
-        sitename = self.edit_sitename.text().strip()
-        if not (province and city and county and sitename):
-            toast(self, "warning", "信息不完整", "请完善省、市、县、网点名称后再下载")
+        dialog = OfficeEditDialog(office, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            conn = self.ctx.connect()
+            try:
+                repo.save_office(conn, self.current_id, dialog.values())
+                self.ctx.log("edit", f"编辑资料：{dialog.values()[3]}")
+            finally:
+                conn.close()
+            widgets.toast(self, "success", "资料已保存")
+            self._reload_filters()
+            self.refresh()
+            self.ctx.notify_data_changed()
+
+    def _delete_office(self) -> None:
+        if self.current_id is None:
             return
-        if self.fetch_worker and self.fetch_worker.isRunning():
+        if not widgets.confirm(self, "删除网点", "删除后该网点的跑戳记录与戳图也会标记删除，并同步到其他设备。建议先导出备份。",
+                               "删除", "取消"):
             return
-        self.download_btn.setEnabled(False)
-        self.download_btn.setText("正在查询…")
-        self.table.setEnabled(False)
-        toast(self, "info", "正在查询官网", f"{province} {city} {county} {sitename}")
-        self.fetch_worker = FetchSingleWorker(province, city, county, sitename, self)
-        self.fetch_worker.success.connect(self.on_fetch_success)
-        self.fetch_worker.failed.connect(self.on_fetch_failed)
-        self.fetch_worker.finished.connect(self.on_fetch_finished)
-        self.fetch_worker.start()
+        conn = self.ctx.connect()
+        try:
+            repo.delete_office(conn, self.current_id)
+        finally:
+            conn.close()
+        self.current_id = None
+        widgets.toast(self, "success", "网点已删除")
+        self.refresh()
+        self.ctx.notify_data_changed()
 
-    def on_fetch_finished(self):
-        self.download_btn.setEnabled(self.current_post_id is not None)
-        self.download_btn.setText("从官网下载")
-        self.table.setEnabled(True)
-        self.fetch_worker = None
+    def _add_office(self) -> None:
+        dialog = AddOfficeDialog(self, self._province(), self._city(), self._county())
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            province, city, county, name = dialog.data()
+            conn = self.ctx.connect()
+            try:
+                new_id = repo.add_office(conn, province, city, county, name)
+            finally:
+                conn.close()
+            widgets.toast(self, "success", "网点已新增")
+            self.current_id = new_id
+            self._reload_filters()
+            self.refresh()
+            self.ctx.notify_data_changed()
 
-    def on_fetch_failed(self, message: str):
-        toast(self, "error", "查询失败", message)
-
-    def on_fetch_success(self, item):
-        if item is None:
-            if ask(self, "未查询到数据",
-                   "在官网未查询到该网点。\n\n是否标记为疑似撤销（将在名称后缀添加“（疑似撤销）”）？",
-                   "标记", "取消"):
-                suffix = self.edit_suffix.text().strip()
-                if "（疑似撤销）" not in suffix:
-                    self.edit_suffix.setText(suffix + "（疑似撤销）" if suffix else "（疑似撤销）")
-                    self.save_post_info()
+    def _export_csv(self) -> None:
+        default_name = f"网点数据_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+        path, _ = QFileDialog.getSaveFileName(self, "导出 CSV", default_name, "CSV 文件 (*.csv)")
+        if not path:
             return
+        conn = self.ctx.connect()
+        try:
+            count = backup.export_csv(conn, path)
+        finally:
+            conn.close()
+        self.ctx.log("sync", f"导出 CSV：{count} 条网点 → {path}")
+        widgets.toast(self, "success", f"已导出 {count} 条网点数据")
+        self.ctx.notify_data_changed()
 
-        official_data = official.official_fields(item)
-        current_data = {
-            "province": self.edit_province.text().strip(),
-            "city": self.edit_city.text().strip(),
-            "county": self.edit_county.text().strip(),
-            "sitename": self.edit_sitename.text().strip(),
-            "sitesuffix": self.edit_suffix.text().strip(),
-            "zipcode": self.edit_zip.text().strip(),
-            "address": self.edit_address.text().strip(),
-            "flagjr": self.edit_jinrong.currentText(),
-            "phone": self.edit_phone.text().strip(),
-            "time": self.edit_time.text().strip(),
-        }
-        differences = []
-        for key in ["province", "city", "county", "sitename", "sitesuffix",
-                    "zipcode", "address", "flagjr", "phone", "time"]:
-            if current_data.get(key) != official_data.get(key):
-                differences.append({
-                    "key": key,
-                    "field": official.FIELD_NAMES.get(key, key),
-                    "current": current_data.get(key) or "（空）",
-                    "official": official_data.get(key) or "（空）",
-                })
-        if not differences:
-            toast(self, "success", "数据已是最新", "与官网数据一致，无需更新")
-            return
+    def focus_search(self) -> None:
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
 
-        def apply_fields(keys: list[str]):
-            mapping = {
-                "province": self.edit_province, "city": self.edit_city, "county": self.edit_county,
-                "sitename": self.edit_sitename, "sitesuffix": self.edit_suffix,
-                "zipcode": self.edit_zip, "address": self.edit_address,
-                "phone": self.edit_phone, "time": self.edit_time,
-            }
-            for key in keys:
-                if key == "flagjr":
-                    index = self.edit_jinrong.findText(official_data.get(key) or "否")
-                    self.edit_jinrong.setCurrentIndex(max(0, index))
-                elif key in mapping:
-                    mapping[key].setText(official_data.get(key) or "")
-            self.save_post_info()
-
-        CompareDialog(differences, official_data, current_data, apply_fields, self).exec()
-
-    def toggle_columns(self):
-        self.compact_columns = not self.compact_columns
-        for column in (5, 9, 10):
-            self.table.setColumnHidden(column, self.compact_columns)
-        self.columns_btn.setText("显示全部列" if self.compact_columns else "精简列")
-
-    def on_theme_changed(self):
-        self.load_page()
-        if self.current_post_id is not None:
-            self.load_detail(self.current_post_id)
-
-    def refresh_related(self):
-        window = self.window()
-        if hasattr(window, "refresh_stats_and_gallery"):
-            window.refresh_stats_and_gallery()
+    def on_theme_changed(self) -> None:
+        self.refresh()

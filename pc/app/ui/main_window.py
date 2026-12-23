@@ -1,127 +1,171 @@
-"""Fluent 主窗口与导航。"""
+"""主窗口：FluentWindow 导航、快捷键、主题切换、窗口状态记忆与后台更新指示。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QIcon, QPainter
+from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication
+from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition
 
-from qfluentwidgets import (
-    FluentIcon as FIF, FluentWindow, NavigationItemPosition, Theme, isDarkTheme, setTheme,
-)
-
-from ..config import APP_NAME, resource_path, save_settings
+from ..config import APP_NAME, APP_VERSION, backups_dir
+from ..context import AppContext
+from . import theme, widgets
+from .dashboard_page import DashboardPage
 from .gallery_page import GalleryPage
-from .lan_page import LanPage
+from .map_page import MapPage
 from .offices_page import OfficesPage
 from .settings_page import SettingsPage
-from .theme import apply_page_background
 from .stats_page import StatsPage
 from .sync_page import SyncPage
+from .update_page import UpdatePage
+
+NAV_ITEMS = [
+    ("dashboard", "工作台", FluentIcon.HOME),
+    ("offices", "网点管理", FluentIcon.LIBRARY),
+    ("map", "邮戳地图", FluentIcon.GLOBE),
+    ("stats", "统计中心", FluentIcon.PIE_SINGLE),
+    ("gallery", "戳卡画廊", FluentIcon.PHOTO),
+    ("sync", "数据同步", FluentIcon.SYNC),
+    ("update", "官网更新", FluentIcon.CLOUD_DOWNLOAD),
+]
 
 
 class MainWindow(FluentWindow):
     def __init__(self, db_path: str, settings: dict):
         super().__init__()
-        self.db_path = db_path
         self.settings = settings
-        self.setWindowTitle(APP_NAME)
-        self.resize(1460, 920)
-        theme_key = settings.get("theme", "light")
-        setTheme({"dark": Theme.DARK, "auto": Theme.AUTO}.get(theme_key, Theme.LIGHT))
-        try:
-            self.setMicaEffectEnabled(False)
-        except Exception:
-            pass
-        self.setBackgroundColor(QColor("#202020") if isDarkTheme() else QColor("#F3F3F3"))
+        self.ctx = AppContext(db_path, settings, self)
+        self.ctx.main_window = self
+        self.setObjectName("MainWindow")
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.resize(1300, 850)
         self.setMinimumSize(1100, 720)
-        icon = resource_path("邮戳.ico")
-        if icon.exists():
-            self.setWindowIcon(QIcon(str(icon)))
-        self.navigationInterface.setExpandWidth(230)
-        self.navigationInterface.setMinimumExpandWidth(900)
+        theme.enable_mica(self)
 
-        self.offices_page = OfficesPage(db_path, settings, self)
-        self.stats_page = StatsPage(db_path, self)
-        self.gallery_page = GalleryPage(db_path, self)
-        self.sync_page = SyncPage(db_path, self)
-        self.lan_page = LanPage(db_path, self)
-        self.settings_page = SettingsPage(db_path, settings, self)
+        self.pages: dict[str, object] = {}
+        self.pages["dashboard"] = DashboardPage(self.ctx)
+        self.pages["offices"] = OfficesPage(self.ctx)
+        self.pages["map"] = MapPage(self.ctx)
+        self.pages["stats"] = StatsPage(self.ctx)
+        self.pages["gallery"] = GalleryPage(self.ctx)
+        self.pages["sync"] = SyncPage(self.ctx)
+        self.pages["update"] = UpdatePage(self.ctx)
+        self.pages["settings"] = SettingsPage(self.ctx)
 
-        self.addSubInterface(self.offices_page, FIF.LIBRARY, "网点管理")
-        self.addSubInterface(self.stats_page, FIF.PIE_SINGLE, "统计")
-        self.addSubInterface(self.gallery_page, FIF.PHOTO, "戳卡画廊")
-        self.addSubInterface(self.sync_page, FIF.SYNC, "数据同步")
-        self.addSubInterface(self.lan_page, FIF.SHARE, "局域网互传")
-        self.addSubInterface(self.settings_page, FIF.SETTING, "设置",
+        for key, text, icon in NAV_ITEMS:
+            self.addSubInterface(self.pages[key], icon, text)
+        self.addSubInterface(self.pages["settings"], FluentIcon.SETTING, "设置",
                              position=NavigationItemPosition.BOTTOM)
-        for page in [self.offices_page, self.stats_page, self.gallery_page,
-                     self.sync_page, self.lan_page, self.settings_page]:
-            apply_page_background(page, page.objectName())
-        self.apply_theme(theme_key, refresh=False)
-        self.navigationInterface.expand(useAni=False)
-        self.stackedWidget.currentChanged.connect(self.on_page_changed)
+        self._key_order = ["dashboard", "offices", "map", "stats", "gallery", "sync", "update", "settings"]
+        for index, key in enumerate(self._key_order[:8], 1):
+            shortcut = QShortcut(QKeySequence(f"Ctrl+{index}"), self)
+            shortcut.activated.connect(lambda k=key: self.navigate(k))
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
+        QShortcut(QKeySequence("F5"), self).activated.connect(self._refresh_current)
 
-    def apply_theme(self, key: str, refresh: bool = True):
-        theme = {"dark": Theme.DARK, "auto": Theme.AUTO}.get(key, Theme.LIGHT)
-        setTheme(theme)
-        self.settings["theme"] = key
-        self.setBackgroundColor(QColor("#202020") if isDarkTheme() else QColor("#F3F3F3"))
-        for page in [self.offices_page, self.stats_page, self.gallery_page,
-                     self.sync_page, self.lan_page, self.settings_page]:
-            apply_page_background(page, page.objectName())
-        if refresh:
-            for page in [self.offices_page, self.stats_page, self.gallery_page, self.settings_page]:
-                if hasattr(page, "on_theme_changed"):
-                    try:
-                        page.on_theme_changed()
-                    except Exception:
-                        pass
+        # 恢复窗口几何
+        geometry = settings.get("window_geometry") or ""
+        if geometry:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(geometry.encode("ascii")))
+            except Exception:
+                pass
 
-    def on_page_changed(self, _index: int):
-        page = self.stackedWidget.currentWidget()
-        if page is self.stats_page:
-            self.stats_page.refresh()
-        elif page is self.gallery_page:
-            self.gallery_page.load_images()
-        elif page is self.sync_page:
-            self.sync_page.refresh()
-        elif page is self.lan_page:
-            self.lan_page.poll()
-        elif page is self.settings_page:
-            self.settings_page.refresh()
+        # 后台任务状态 & 月度计划定时检查
+        self._running_flag = False
+        self._status_timer = QTimer(self)
+        self._status_timer.setInterval(500)
+        self._status_timer.timeout.connect(self._update_title_indicator)
+        self._status_timer.start()
+        self._schedule_timer = QTimer(self)
+        self._schedule_timer.setInterval(60_000)
+        self._schedule_timer.timeout.connect(self._check_schedule)
+        self._schedule_timer.start()
+        QTimer.singleShot(3500, self._check_schedule)
+        self._refresh_current()
 
-    def refresh_stats_and_gallery(self):
+    # ------------------------------------------------------------ 导航
+    def navigate(self, key: str) -> None:
+        page = self.pages.get(key)
+        if page is None:
+            return
+        self.switchTo(page)
         try:
-            self.stats_page.refresh()
-            self.gallery_page.load_images()
-            self.sync_page.refresh_counts()
+            if hasattr(page, "refresh"):
+                page.refresh()
         except Exception:
             pass
 
-    def refresh_all(self):
-        self.offices_page.reload_filters()
-        self.offices_page.load_page()
-        if self.offices_page.current_post_id is not None:
-            self.offices_page.load_detail(self.offices_page.current_post_id)
-        self.stats_page.refresh()
-        self.gallery_page.load_images()
-        self.sync_page.refresh_counts()
-        self.settings_page.refresh()
+    def _refresh_current(self) -> None:
+        page = self.stackedWidget.currentWidget()
+        try:
+            if hasattr(page, "refresh"):
+                page.refresh()
+        except Exception:
+            pass
 
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#202020") if isDarkTheme() else QColor("#F3F3F3"))
-        painter.drawRect(self.rect())
+    def _focus_search(self) -> None:
+        page = self.pages.get("offices")
+        if hasattr(page, "focus_search"):
+            self.navigate("offices")
+            page.focus_search()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.setBackgroundColor(QColor("#202020") if isDarkTheme() else QColor("#F3F3F3"))
+    # ------------------------------------------------------------ 主题
+    def on_theme_changed(self) -> None:
+        for page in self.pages.values():
+            try:
+                if hasattr(page, "on_theme_changed"):
+                    page.on_theme_changed()
+            except Exception:
+                pass
         self.update()
 
-    def closeEvent(self, event):
-        self.lan_page.shutdown()
-        self.settings["page_size"] = self.offices_page.page_size
-        save_settings(self.settings)
-        super().closeEvent(event)
+    # ------------------------------------------------------------ 后台状态
+    def _update_title_indicator(self) -> None:
+        controller = self.ctx.update_controller
+        running = controller.running
+        if running:
+            state = controller.snapshot()
+            total = int(state.get("total_jobs") or 0)
+            done = int(state.get("done_jobs") or 0)
+            self.setWindowTitle(f"{APP_NAME} {APP_VERSION} · 官网更新 {done}/{total}")
+            self._running_flag = True
+        elif self._running_flag:
+            self._running_flag = False
+            self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+
+    def _check_schedule(self) -> None:
+        try:
+            started = self.ctx.update_controller.maybe_run_scheduled(self.ctx.settings)
+            if started:
+                self.ctx.log("update", "月度计划自动触发官网数据更新")
+                widgets.toast(self, "info", "月度自动更新已开始", "可在「官网更新」页面查看进度，任务在后台运行")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 关闭
+    def closeEvent(self, event):  # noqa: N802
+        controller = self.ctx.update_controller
+        if controller.running:
+            if not widgets.confirm(self, "官网更新仍在后台运行",
+                                   "退出程序会停止正在进行的官网更新（已完成的部分已保存）。确定退出吗？",
+                                   "停止并退出", "继续等待"):
+                event.ignore()
+                return
+            controller.stop()
+            controller.wait(3000)
+        try:
+            sync_page = self.pages.get("sync")
+            if sync_page is not None and hasattr(sync_page, "shutdown"):
+                sync_page.shutdown()
+        except Exception:
+            pass
+        try:
+            self.ctx.stop_lan()
+        except Exception:
+            pass
+        try:
+            self.settings["window_geometry"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+            self.ctx.save_settings()
+        except Exception:
+            pass
+        event.accept()

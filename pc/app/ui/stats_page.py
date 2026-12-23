@@ -1,299 +1,173 @@
-"""统计页：完成度、日戳、景戳、未集列表。"""
+"""统计页：日戳 / 景戳 / 未集三张统计表，可导出 CSV。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QHBoxLayout, QHeaderView, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget,
-)
+import csv
+from datetime import datetime
 
-from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, ComboBox, PushButton, SegmentedWidget,
-    StrongBodyLabel, TableWidget,
-)
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
+from qfluentwidgets import CaptionLabel, ComboBox, FluentIcon, Pivot, PushButton
 
 from .. import repo
-from ..db import connect
-from .theme import paint_status_item, style_table
-from .widgets import PageHeader, StatCard
+from ..context import AppContext
+from .widgets import MetricCard, PageHeader, SurfaceCard, card_title
+
+PIVOT_KEYS = ["日戳统计", "景戳统计", "未集统计"]
 
 
 class StatsPage(QWidget):
-    def __init__(self, db_path: str, parent=None):
+    def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
-        self.db_path = db_path
-        self.filter_province = ""
-        self.filter_city = ""
-        self.filter_county = ""
-        self.setObjectName("statsPage")
-        self.build_ui()
-        self.reload_filters()
-        self.refresh()
-
-    def build_ui(self):
+        self.ctx = ctx
+        self.setObjectName("StatsPage")
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
+        root.setContentsMargins(28, 22, 28, 22)
         root.setSpacing(12)
-        self.header = PageHeader("统计", "集邮完成情况", self)
-        root.addWidget(self.header)
+        root.addWidget(PageHeader("统计中心", "三张表看清收集进度，支持按条件筛选与导出 CSV"))
 
-        filter_card = CardWidget(self)
-        filter_layout = QHBoxLayout(filter_card)
-        filter_layout.setContentsMargins(16, 12, 16, 12)
-        filter_layout.setSpacing(8)
-        filter_layout.addWidget(BodyLabel("省", self))
-        self.province_combo = ComboBox(self)
-        self.province_combo.setFixedWidth(130)
-        self.province_combo.currentIndexChanged.connect(self.on_province_changed)
-        filter_layout.addWidget(self.province_combo)
-        filter_layout.addWidget(BodyLabel("市", self))
-        self.city_combo = ComboBox(self)
-        self.city_combo.setFixedWidth(130)
-        self.city_combo.currentIndexChanged.connect(self.on_city_changed)
-        filter_layout.addWidget(self.city_combo)
-        filter_layout.addWidget(BodyLabel("区/县", self))
-        self.county_combo = ComboBox(self)
-        self.county_combo.setFixedWidth(130)
-        self.county_combo.currentIndexChanged.connect(self.on_county_changed)
-        filter_layout.addWidget(self.county_combo)
-        self.reset_btn = PushButton("重置筛选", self)
-        self.reset_btn.clicked.connect(self.reset_filters)
-        filter_layout.addWidget(self.reset_btn)
-        filter_layout.addStretch(1)
-        self.scope_label = CaptionLabel("", self)
-        filter_layout.addWidget(self.scope_label)
-        root.addWidget(filter_card)
+        metric_row = QHBoxLayout()
+        metric_row.setSpacing(14)
+        self.card_total = MetricCard("网点总数", FluentIcon.LIBRARY, "primary_soft")
+        self.card_ri = MetricCard("日戳已集", FluentIcon.ACCEPT, "green_soft")
+        self.card_jing = MetricCard("景戳已集", FluentIcon.PHOTO, "blue_soft")
+        self.card_rate = MetricCard("综合完成率", FluentIcon.PIE_SINGLE, "amber_soft")
+        for card in (self.card_total, self.card_ri, self.card_jing, self.card_rate):
+            metric_row.addWidget(card, 1)
+        root.addLayout(metric_row)
 
-        cards = QHBoxLayout()
-        cards.setSpacing(10)
-        self.card_total = StatCard("总数", "0", "#6C757D", self)
-        self.card_done = StatCard("已完成", "0", "#2E9D63", self)
-        self.card_partial = StatCard("部分完成", "0", "#C98A00", self)
-        self.card_todo = StatCard("未完成", "0", "#C94A4A", self)
-        self.card_rate = StatCard("完成率", "0.0%", "#2F6BFF", self)
-        for card in [self.card_total, self.card_done, self.card_partial, self.card_todo, self.card_rate]:
-            cards.addWidget(card, 1)
-        root.addLayout(cards)
+        tab_card = SurfaceCard(padding=14)
+        top = QHBoxLayout()
+        self.pivot = Pivot()
+        for key in PIVOT_KEYS:
+            self.pivot.addItem(routeKey=key, text=key)
+        top.addWidget(self.pivot)
+        top.addStretch(1)
+        self.filter_combo = ComboBox()
+        self.filter_combo.addItems(["全部未集", "未集日戳", "未集景戳", "日戳景戳都未集"])
+        self.filter_combo.currentIndexChanged.connect(lambda _: self._load_tab())
+        self.export_btn = PushButton(FluentIcon.SAVE_AS, "导出当前表")
+        self.export_btn.clicked.connect(self._export_current)
+        top.addWidget(self.filter_combo)
+        top.addWidget(self.export_btn)
+        tab_card.body.addLayout(top)
+        self.info_label = CaptionLabel("")
+        tab_card.body.addWidget(self.info_label)
 
-        self.segment = SegmentedWidget(self)
-        self.segment.addItem("completion", "完成度明细")
-        self.segment.addItem("ri", "日戳")
-        self.segment.addItem("jing", "景戳")
-        self.segment.addItem("todo", "未集列表")
-        self.segment.setCurrentItem("completion")
-        self.segment.currentItemChanged.connect(self.on_segment_changed)
-        root.addWidget(self.segment)
+        self.stack = QWidget()
+        stack_layout = QVBoxLayout(self.stack)
+        stack_layout.setContentsMargins(0, 0, 0, 0)
+        self.table = QTableWidget(0, 3)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        stack_layout.addWidget(self.table)
+        tab_card.body.addWidget(self.table, 1)
+        root.addWidget(tab_card, 1)
 
-        self.stack = QStackedWidget(self)
-        self.completion_table = self._make_table(
-            ["省", "市", "县", "网点名称", "状态"], {3: "stretch"})
-        self.ri_table = self._make_table(["省", "市", "县", "网点名称"], {3: "stretch"})
-        self.jing_table = self._make_table(
-            ["省", "市", "县", "网点名称", "景戳详情"], {3: "stretch", 4: "stretch"})
-        self.todo_table = self._make_table(
-            ["省", "市", "县", "网点名称", "日戳状态", "景戳状态"], {3: "stretch"})
-
-        completion_page = self._wrap_table(self.completion_table, "完成度明细")
-        ri_page = self._wrap_table(self.ri_table, "已集日戳列表")
-        jing_page = self._wrap_table(self.jing_table, "已集景戳列表")
-
-        todo_page = CardWidget(self)
-        todo_layout = QVBoxLayout(todo_page)
-        todo_layout.setContentsMargins(12, 12, 12, 12)
-        todo_layout.setSpacing(8)
-        todo_bar = QHBoxLayout()
-        todo_bar.addWidget(StrongBodyLabel("未集列表", self))
-        todo_bar.addSpacing(12)
-        todo_bar.addWidget(BodyLabel("筛选未集", self))
-        self.todo_filter = ComboBox(self)
-        self.todo_filter.addItems(["全部", "仅未集日戳", "仅未集景戳", "日戳景戳都未集"])
-        self.todo_filter.setFixedWidth(150)
-        self.todo_filter.currentIndexChanged.connect(self.load_todo_table)
-        todo_bar.addWidget(self.todo_filter)
-        todo_bar.addStretch(1)
-        self.todo_stats = CaptionLabel("", self)
-        todo_bar.addWidget(self.todo_stats)
-        todo_layout.addLayout(todo_bar)
-        todo_layout.addWidget(self.todo_table, 1)
-
-        for page in [completion_page, ri_page, jing_page, todo_page]:
-            self.stack.addWidget(page)
-        root.addWidget(self.stack, 1)
-
-    def _make_table(self, headers: list[str], stretch: dict) -> TableWidget:
-        table = TableWidget(self)
-        style_table(table)
-        table.setColumnCount(len(headers))
-        table.setHorizontalHeaderLabels(headers)
-        header = table.horizontalHeader()
-        # 大表必须避免 ResizeToContents：每次 setItem 都会触发全表测量，1911 行会卡死。
-        for index in range(len(headers)):
-            header.setSectionResizeMode(index, QHeaderView.ResizeMode.Stretch)
-        return table
-
-    def _wrap_table(self, table: TableWidget, title: str) -> CardWidget:
-        card = CardWidget(self)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
-        bar = QHBoxLayout()
-        bar.addWidget(StrongBodyLabel(title, self))
-        bar.addStretch(1)
-        if title == "已集日戳列表":
-            self.ri_stats = CaptionLabel("", self)
-            bar.addWidget(self.ri_stats)
-        elif title == "已集景戳列表":
-            self.jing_stats = CaptionLabel("", self)
-            bar.addWidget(self.jing_stats)
-        layout.addLayout(bar)
-        layout.addWidget(table, 1)
-        return card
-
-    # ---------------- 筛选 ----------------
-    def reload_filters(self):
-        conn = connect(self.db_path)
-        try:
-            provinces = repo.list_provinces(conn)
-            self.province_combo.blockSignals(True)
-            self.province_combo.clear()
-            self.province_combo.addItem("全部", userData="")
-            for value in provinces:
-                self.province_combo.addItem(value, userData=value)
-            index = self.province_combo.findData(self.filter_province)
-            self.province_combo.setCurrentIndex(index if index >= 0 else 0)
-            if self.province_combo.currentIndex() == 0:
-                self.filter_province = ""
-            self.province_combo.blockSignals(False)
-
-            cities = repo.list_cities(conn, self.filter_province)
-            self.city_combo.blockSignals(True)
-            self.city_combo.clear()
-            self.city_combo.addItem("全部", userData="")
-            for value in cities:
-                self.city_combo.addItem(value, userData=value)
-            index = self.city_combo.findData(self.filter_city)
-            self.city_combo.setCurrentIndex(index if index >= 0 else 0)
-            if self.city_combo.currentIndex() == 0:
-                self.filter_city = ""
-            self.city_combo.blockSignals(False)
-
-            counties = repo.list_counties(conn, self.filter_province, self.filter_city)
-            self.county_combo.blockSignals(True)
-            self.county_combo.clear()
-            self.county_combo.addItem("全部", userData="")
-            for value in counties:
-                self.county_combo.addItem(value, userData=value)
-            index = self.county_combo.findData(self.filter_county)
-            self.county_combo.setCurrentIndex(index if index >= 0 else 0)
-            if self.county_combo.currentIndex() == 0:
-                self.filter_county = ""
-            self.county_combo.blockSignals(False)
-        finally:
-            conn.close()
-
-    def on_province_changed(self, _index: int):
-        self.filter_province = self.province_combo.currentData() or ""
-        self.filter_city = ""
-        self.filter_county = ""
-        self.reload_filters()
+        self.pivot.currentItemChanged.connect(lambda _: self._on_tab_changed())
+        self._current_key = "日戳统计"
+        self._rows_data: list[list[str]] = []
         self.refresh()
 
-    def on_city_changed(self, _index: int):
-        self.filter_city = self.city_combo.currentData() or ""
-        self.filter_county = ""
-        self.reload_filters()
-        self.refresh()
+    def _on_tab_changed(self):
+        self._current_key = self.pivot.currentRouteKey() or "日戳统计"
+        self._load_tab()
 
-    def on_county_changed(self, _index: int):
-        self.filter_county = self.county_combo.currentData() or ""
-        self.refresh()
-
-    def reset_filters(self):
-        self.filter_province = ""
-        self.filter_city = ""
-        self.filter_county = ""
-        self.reload_filters()
-        self.refresh()
-
-    def on_segment_changed(self, route_key: str):
-        index = {"completion": 0, "ri": 1, "jing": 2, "todo": 3}.get(route_key, 0)
-        self.stack.setCurrentIndex(index)
-
-    # ---------------- 数据 ----------------
     def refresh(self):
-        conn = connect(self.db_path)
+        conn = self.ctx.connect()
         try:
-            data = repo.completion_data(conn, self.filter_province, self.filter_city, self.filter_county)
-            counts = repo.postmark_counts(conn)
-            ri_rows = repo.ri_rows(conn)
-            jing_rows = repo.jing_rows(conn)
+            stats = repo.dashboard_stats(conn)
+            self._load_rows(conn)
+        finally:
+            conn.close()
+        counts = stats["counts"]
+        pm = stats["postmark"]
+        self.card_total.set_value(f"{counts['offices']:,}")
+        self.card_ri.set_value(f"{pm['ri_done']:,}")
+        self.card_jing.set_value(f"{pm['jing_done']:,}")
+        self.card_rate.set_value(f"{stats['completion']['rate']:.1f}%")
+        for card in (self.card_total, self.card_ri, self.card_jing, self.card_rate):
+            card.refresh_theme()
+        self._load_tab()
+
+    def _load_rows(self, conn):
+        self._ri_rows = [[r[1] or "", r[2] or "", r[3] or "", r[4] or ""] for r in repo.ri_rows(conn)]
+        self._jing_rows = [[r[1] or "", r[2] or "", r[3] or "", r[4] or "", r[5] or ""] for r in repo.jing_rows(conn)]
+        self._not_rows = {
+            0: [[r[1] or "", r[2] or "", r[3] or "", r[4] or "", r[5] or "", r[6] or ""]
+                for r in repo.not_collected_rows(conn, 0)],
+        }
+        self._not_conn_ready = True
+
+    def _get_not_rows(self, filter_type: int):
+        if filter_type == 0:
+            return self._not_rows[0]
+        conn = self.ctx.connect()
+        try:
+            return [[r[1] or "", r[2] or "", r[3] or "", r[4] or "", r[5] or "", r[6] or ""]
+                    for r in repo.not_collected_rows(conn, filter_type)]
         finally:
             conn.close()
 
-        self.card_total.set_value(str(data["total"]))
-        self.card_done.set_value(str(data["completed"]))
-        self.card_partial.set_value(str(data["partial"]))
-        self.card_todo.set_value(str(data["not_completed"]))
-        self.card_rate.set_value(f"{data['rate']:.1f}%")
-        self.header.set_subtitle(f"完成率 {data['rate']:.1f}% · 共 {data['total']} 个网点")
-        scope = "全国" if not (self.filter_province or self.filter_city or self.filter_county) else " ".join(
-            part for part in [self.filter_province, self.filter_city, self.filter_county] if part)
-        self.scope_label.setText(f"统计范围：{scope}")
-
-        self.ri_stats.setText(f"已集 {counts['ri_done']} · 未集 {counts['ri_todo']}")
-        self.jing_stats.setText(
-            f"已集 {counts['jing_done']} · 未集 {counts['jing_todo']} · 本局无景戳 {counts['jing_none']}")
-
-        self.fill_completion(data["rows"])
-        self.fill_simple(self.ri_table, ri_rows, 4)
-        self.fill_jing(jing_rows)
-        self.load_todo_table()
-
-    def fill_completion(self, rows):
-        self.completion_table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            status, kind = repo.status_text(row["Status_ri"], row["Status_jing"])
-            values = [row["Province"], row["City"], row["County"], row["Sitename"], status]
-            for j, value in enumerate(values):
-                item = QTableWidgetItem("" if value is None else str(value))
-                if j == 4:
+    def _load_tab(self):
+        key = self._current_key
+        is_not = key == "未集统计"
+        self.filter_combo.setVisible(is_not)
+        if key == "日戳统计":
+            headers = ["省份", "城市", "区县", "已集日戳网点"]
+            data = self._ri_rows
+        elif key == "景戳统计":
+            headers = ["省份", "城市", "区县", "已集景戳网点", "景戳信息"]
+            data = self._jing_rows
+        else:
+            headers = ["省份", "城市", "区县", "网点名称", "日戳状态", "景戳状态"]
+            filter_type = max(0, self.filter_combo.currentIndex())
+            data = self._get_not_rows(filter_type)
+        self._rows_data = data
+        self.table.clear()
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.setRowCount(len(data))
+        for r_index, row in enumerate(data):
+            for c_index, value in enumerate(row):
+                item = QTableWidgetItem(str(value))
+                if len(headers) > 4 and c_index >= 4:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                paint_status_item(item, kind)
-                self.completion_table.setItem(i, j, item)
+                self.table.setItem(r_index, c_index, item)
+        self.info_label.setText(f"{key} · 共 {len(data):,} 条")
+        self.table.resizeColumnsToContents()
+        self.table.horizontalHeader().setSectionResizeMode(len(headers) - 1 if key == "景戳统计" else 1,
+                                                           QHeaderView.ResizeMode.Stretch)
 
-    def fill_simple(self, table: TableWidget, rows, columns: int):
-        table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            for j in range(columns):
-                value = row[j + 1]
-                table.setItem(i, j, QTableWidgetItem("" if value is None else str(value)))
-
-    def fill_jing(self, rows):
-        self.jing_table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            values = [row["Province"], row["City"], row["County"], row["Sitename"], row["JingInformation"]]
-            for j, value in enumerate(values):
-                self.jing_table.setItem(i, j, QTableWidgetItem("" if value is None else str(value)))
-
-    def load_todo_table(self):
-        conn = connect(self.db_path)
+    def _export_current(self):
+        default_name = f"{self._current_key}_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+        path, _ = QFileDialog.getSaveFileName(self, "导出统计表", default_name, "CSV 文件 (*.csv)")
+        if not path:
+            return
+        conn = self.ctx.connect()
         try:
-            rows = repo.not_collected_rows(conn, self.todo_filter.currentIndex())
+            if self._current_key == "日戳统计":
+                rows = [[r[1] or "", r[2] or "", r[3] or "", r[4] or ""] for r in repo.ri_rows(conn)]
+                headers = ["省份", "城市", "区县", "已集日戳网点"]
+            elif self._current_key == "景戳统计":
+                rows = [[r[1] or "", r[2] or "", r[3] or "", r[4] or "", r[5] or ""] for r in repo.jing_rows(conn)]
+                headers = ["省份", "城市", "区县", "已集景戳网点", "景戳信息"]
+            else:
+                filter_type = max(0, self.filter_combo.currentIndex())
+                rows = [[r[1] or "", r[2] or "", r[3] or "", r[4] or "", r[5] or "", r[6] or ""]
+                        for r in repo.not_collected_rows(conn, filter_type)]
+                headers = ["省份", "城市", "区县", "网点名称", "日戳状态", "景戳状态"]
         finally:
             conn.close()
-        self.todo_table.setRowCount(len(rows))
-        ri_todo = jing_todo = 0
-        for i, row in enumerate(rows):
-            values = [row[1], row[2], row[3], row[4], row[5], row[6]]
-            for j, value in enumerate(values):
-                item = QTableWidgetItem("" if value is None else str(value))
-                if j >= 4:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.todo_table.setItem(i, j, item)
-            if row[5] == "未集":
-                ri_todo += 1
-            if row[6] == "未集":
-                jing_todo += 1
-        self.todo_stats.setText(f"共 {len(rows)} 条 · 未集日戳 {ri_todo} · 未集景戳 {jing_todo}")
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(headers)
+            writer.writerows(rows)
+        from . import widgets
+        widgets.toast(self, "success", f"已导出 {len(rows)} 条记录")
 
     def on_theme_changed(self):
         self.refresh()

@@ -1,199 +1,164 @@
-"""戳卡画廊：分页缩略图、双击查看大图、全屏浏览。"""
+"""戳卡画廊：瀑布流缩略图，支持搜索、分页加载与大图查看。"""
 from __future__ import annotations
 
-import math
-
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QPixmap, QShortcut, QKeySequence
-from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget,
-)
-
-from qfluentwidgets import (
-    BodyLabel, CaptionLabel, ComboBox, FluentIcon as FIF, PushButton, StrongBodyLabel, isDarkTheme,
-)
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget)
+from qfluentwidgets import (CaptionLabel, FluentIcon, FlowLayout, PrimaryPushButton, PushButton,
+                            SearchLineEdit, StrongBodyLabel, TransparentToolButton)
 
 from .. import repo
-from ..db import connect
-from .dialogs import ImageViewer
-from .widgets import ClickableLabel, PageHeader
+from ..context import AppContext
+from . import theme
+from .dialogs import ImageViewerDialog
+from .widgets import PageHeader, SurfaceCard, card_title
+
+
+class GalleryCard(QFrame):
+    clicked = Signal(int)
+
+    def __init__(self, data: bytes, title: str, subtitle: str, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(196, 228)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        pal = theme.palette()
+        self.setStyleSheet(f"GalleryCard{{background:{pal['surface']}; border:1px solid {pal['border']}; border-radius:14px;}}"
+                           f"GalleryCard:hover{{border:1px solid {pal['primary']};}}")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+        thumb = QLabel()
+        thumb.setFixedSize(176, 162)
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setStyleSheet(f"background: {pal['surface_alt']}; border-radius: 10px;")
+        pixmap = QPixmap()
+        pixmap.loadFromData(data)
+        if not pixmap.isNull():
+            thumb.setPixmap(pixmap.scaled(176, 162, Qt.AspectRatioMode.KeepAspectRatio,
+                                          Qt.TransformationMode.SmoothTransformation))
+        layout.addWidget(thumb)
+        name_label = StrongBodyLabel(title)
+        name_label.setWordWrap(False)
+        name_label.setToolTip(title)
+        layout.addWidget(name_label)
+        layout.addWidget(CaptionLabel(subtitle))
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(1)
+        super().mousePressEvent(event)
 
 
 class GalleryPage(QWidget):
-    def __init__(self, db_path: str, parent=None):
+    PAGE = 48
+
+    def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
-        self.db_path = db_path
-        self.page_size = 12
-        self.current_page = 0
-        self.total_count = 0
-        self.setObjectName("galleryPage")
-        self.build_ui()
-        self.load_images()
+        self.ctx = ctx
+        self.setObjectName("GalleryPage")
+        self._offset = 0
+        self._total = 0
+        self._cards: list[QWidget] = []
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(320)
+        self._search_timer.timeout.connect(self._reset)
 
-    def build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
+        root.setContentsMargins(28, 22, 28, 22)
         root.setSpacing(12)
-        top = QHBoxLayout()
-        self.header = PageHeader("戳卡画廊", "共 0 张图片", self)
-        top.addWidget(self.header, 1)
-        self.full_btn = PushButton(FIF.FULL_SCREEN, "全屏浏览", self)
-        self.full_btn.clicked.connect(self.toggle_fullscreen)
-        top.addWidget(self.full_btn)
-        root.addLayout(top)
+        header = PageHeader("戳卡画廊", "收藏的每一张戳卡，都是跑戳路上的纪念")
+        self.count_label = CaptionLabel("共 0 张")
+        self.search_edit = SearchLineEdit()
+        self.search_edit.setPlaceholderText("按网点 / 区县 / 省份搜索戳卡")
+        self.search_edit.setMinimumWidth(220)
+        self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
+        header.actions_layout.addWidget(self.search_edit)
+        header.actions_layout.addWidget(self.count_label)
+        root.addWidget(header)
 
-        toolbar = QHBoxLayout()
-        self.prev_btn = PushButton("上一页", self)
-        self.next_btn = PushButton("下一页", self)
-        self.page_label = CaptionLabel("", self)
-        self.size_combo = ComboBox(self)
-        self.size_combo.setFixedWidth(96)
-        for value in sorted({6, 12, 18, 24, 30, self.page_size}):
-            self.size_combo.addItem(str(value), userData=value)
-        self.size_combo.setCurrentIndex(self.size_combo.findData(self.page_size))
-        self.size_combo.currentIndexChanged.connect(self.change_page_size)
-        toolbar.addWidget(self.prev_btn)
-        toolbar.addWidget(self.next_btn)
-        toolbar.addSpacing(8)
-        toolbar.addWidget(self.page_label)
-        toolbar.addStretch(1)
-        toolbar.addWidget(BodyLabel("每页显示", self))
-        toolbar.addWidget(self.size_combo)
-        toolbar.addWidget(BodyLabel("张", self))
-        root.addLayout(toolbar)
-
-        self.scroll = QScrollArea(self)
+        self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setAutoFillBackground(False)
-        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.setStyleSheet("QScrollArea{background: transparent; border: none;}")
         self.container = QWidget()
-        self.container.setObjectName("galleryContainer")
-        self.container.setAutoFillBackground(False)
-        self.container.setStyleSheet("QWidget#galleryContainer { background: transparent; }")
-        self.grid = QGridLayout(self.container)
-        self.grid.setContentsMargins(0, 4, 8, 8)
-        self.grid.setHorizontalSpacing(14)
-        self.grid.setVerticalSpacing(14)
-        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        self.container.setStyleSheet("background: transparent;")
+        self.flow = FlowLayout(self.container, needAni=False)
+        self.flow.setContentsMargins(2, 2, 2, 2)
+        self.flow.setHorizontalSpacing(14)
+        self.flow.setVerticalSpacing(14)
         self.scroll.setWidget(self.container)
         root.addWidget(self.scroll, 1)
 
-        self.prev_btn.clicked.connect(self.prev_page)
-        self.next_btn.clicked.connect(self.next_page)
-        self.f11_shortcut = QShortcut(QKeySequence("F11"), self)
-        self.f11_shortcut.activated.connect(self.toggle_fullscreen)
-        self.esc_shortcut = QShortcut(QKeySequence("Esc"), self)
-        self.esc_shortcut.activated.connect(self.exit_fullscreen)
+        bottom = QHBoxLayout()
+        self.empty_label = CaptionLabel("还没有戳卡图片，可在「网点管理」中为网点添加戳图。")
+        self.load_more_btn = PushButton("加载更多")
+        self.load_more_btn.clicked.connect(self._load_more)
+        bottom.addWidget(self.empty_label)
+        bottom.addStretch(1)
+        bottom.addWidget(self.load_more_btn)
+        root.addLayout(bottom)
+        QTimer.singleShot(0, self._reset)
 
-    def load_images(self):
-        conn = connect(self.db_path)
+    def _reset(self):
+        old_container = self.container
+        self.container = QWidget()
+        self.container.setStyleSheet("background: transparent;")
+        self.flow = FlowLayout(self.container, needAni=False)
+        self.flow.setContentsMargins(2, 2, 2, 2)
+        self.flow.setHorizontalSpacing(14)
+        self.flow.setVerticalSpacing(14)
+        self.scroll.setWidget(self.container)
+        self._cards.clear()
+        self._offset = 0
+        conn = self.ctx.connect()
         try:
-            self.total_count = repo.gallery_count(conn)
-            rows = repo.gallery_page(conn, self.page_size, self.current_page * self.page_size)
+            self._total = repo.gallery_count(conn, self.search_edit.text())
         finally:
             conn.close()
+        self.count_label.setText(f"共 {self._total:,} 张")
+        self._load_more(first=True)
 
-        while self.grid.count():
-            item = self.grid.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
-
-        for index, row in enumerate(rows):
-            pixmap = QPixmap()
-            pixmap.loadFromData(row["img"])
-            tile = QWidget(self.container)
-            tile.setFixedWidth(218)
-            tile_layout = QVBoxLayout(tile)
-            tile_layout.setContentsMargins(0, 0, 0, 0)
-            tile_layout.setSpacing(6)
-
-            label = ClickableLabel(tile)
-            label.setFixedSize(210, 210)
-            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            bg = "#2B2B2B" if isDarkTheme() else "#FFFFFF"
-            border = "rgba(255,255,255,0.12)" if isDarkTheme() else "rgba(0,0,0,0.10)"
-            label.setStyleSheet(f"border: 1px solid {border}; border-radius: 10px; background: {bg};")
-            if not pixmap.isNull():
-                label.setPixmap(pixmap.scaled(
-                    198, 198, Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation))
-            else:
-                label.setText("加载失败")
-
-            info = {
-                "province": row["Province"], "city": row["City"],
-                "county": row["County"], "sitename": row["Sitename"],
-            }
-            image_id = row["ID"]
-            label.doubleClicked.connect(
-                lambda image_id=image_id, info=info: self.open_large(image_id, info))
-
-            location = " ".join(part for part in [row["Province"], row["City"], row["County"]] if part)
-            name = StrongBodyLabel(row["Sitename"] or "未知网点", tile)
-            name.setWordWrap(True)
-            name.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-            where = CaptionLabel(location, tile)
-            where.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            where.setWordWrap(True)
-
-            tile_layout.addWidget(label)
-            tile_layout.addWidget(name)
-            tile_layout.addWidget(where)
-            self.grid.addWidget(tile, index // 4, index % 4,
-                                 Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-
-        total_pages = max(1, math.ceil(self.total_count / self.page_size))
-        self.current_page = min(self.current_page, total_pages - 1)
-        self.page_label.setText(f"第 {self.current_page + 1} / {total_pages} 页 · 共 {self.total_count} 张")
-        self.header.set_subtitle(f"共 {self.total_count} 张戳卡图片")
-        self.prev_btn.setEnabled(self.current_page > 0)
-        self.next_btn.setEnabled(self.current_page + 1 < total_pages)
-        self.scroll.verticalScrollBar().setValue(0)
-
-    def open_large(self, image_id: int, info: dict):
-        conn = connect(self.db_path)
+    def _load_more(self, first: bool = False):
+        conn = self.ctx.connect()
         try:
-            row = repo.get_image(conn, image_id)
+            rows = repo.gallery_page(conn, self.PAGE, self._offset, self.search_edit.text())
         finally:
             conn.close()
-        if not row or row["img"] is None:
-            return
-        pixmap = QPixmap()
-        pixmap.loadFromData(row["img"])
-        ImageViewer(pixmap, info, self).exec()
+        palette = theme.palette()
+        for row in rows:
+            data = bytes(row["img"]) if row["img"] is not None else b""
+            subtitle = " · ".join(x for x in (row["Province"], row["City"], row["County"]) if x)
+            card = GalleryCard(data, row["Sitename"] or "未命名网点", subtitle)
+            card.clicked.connect(lambda _=1, oid=row["post_id"], iid=row["ID"]: self._open_viewer(oid, iid))
+            self.flow.addWidget(card)
+            self._cards.append(card)
+        self._offset += len(rows)
+        self.load_more_btn.setVisible(self._offset < self._total)
+        self.empty_label.setVisible(self._total == 0)
+        self.count_label.setText(f"共 {self._total:,} 张 · 已显示 {self._offset:,} 张")
 
-    def prev_page(self):
-        if self.current_page > 0:
-            self.current_page -= 1
-            self.load_images()
+    def _open_viewer(self, office_id: int, image_id: int):
+        conn = self.ctx.connect()
+        try:
+            office = repo.get_office(conn, office_id)
+            images = repo.list_images(conn, office_id)
+        finally:
+            conn.close()
+        payload = []
+        start = 0
+        name = office["Sitename"] if office else "网点"
+        for index, row in enumerate(images):
+            if row["img"] is None:
+                continue
+            if row["ID"] == image_id:
+                start = len(payload)
+            payload.append((bytes(row["img"]), f"{name} · 戳图 {len(payload) + 1}"))
+        if payload:
+            ImageViewerDialog(payload, start, self).exec()
 
-    def next_page(self):
-        total_pages = max(1, math.ceil(self.total_count / self.page_size))
-        if self.current_page + 1 < total_pages:
-            self.current_page += 1
-            self.load_images()
-
-    def change_page_size(self, _index: int = 0):
-        self.page_size = int(self.size_combo.currentText() or 12)
-        self.current_page = 0
-        self.load_images()
-
-    def toggle_fullscreen(self):
-        window = self.window()
-        if window.isFullScreen():
-            window.showNormal()
-            self.full_btn.setText("全屏浏览")
-        else:
-            window.showFullScreen()
-            self.full_btn.setText("退出全屏")
-
-    def exit_fullscreen(self):
-        window = self.window()
-        if window.isFullScreen():
-            window.showNormal()
-            self.full_btn.setText("全屏浏览")
+    def refresh(self):
+        self._reset()
 
     def on_theme_changed(self):
-        self.load_images()
+        self._reset()

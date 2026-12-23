@@ -1,386 +1,280 @@
-"""对话框与后台任务。"""
+"""弹窗集合：新增网点、图片查看器（缩放/旋转/翻页）、二维码配对、同步预览。"""
 from __future__ import annotations
 
-from typing import Callable, Optional
+from io import BytesIO
 
-from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPlainTextEdit, QScrollArea, QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QVBoxLayout, QWidget)
+from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, PrimaryPushButton,
+                            PushButton, StrongBodyLabel, SubtitleLabel, TransparentToolButton)
 
-from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CheckBox, ComboBox, InfoBar, InfoBarPosition, LineEdit,
-    MessageBox, PrimaryPushButton, PushButton, StrongBodyLabel, SubtitleLabel, TextEdit,
-    isDarkTheme,
-)
-
-from .. import official
-from ..official import FIELD_NAMES
-
-
-def apply_dialog_style(dialog: QDialog) -> None:
-    color = "#202020" if isDarkTheme() else "#F7F7F7"
-    dialog.setStyleSheet(f"QDialog {{ background-color: {color}; }}")
-
-
-def toast(parent: QWidget, kind: str, title: str, content: str = "") -> None:
-    method = getattr(InfoBar, kind, InfoBar.info)
-    method(title, content, parent=parent, position=InfoBarPosition.TOP_RIGHT, duration=2600)
-
-
-def ask(parent: QWidget, title: str, content: str, yes: str = "确定", no: str = "取消") -> bool:
-    box = MessageBox(title, content, parent)
-    box.yesButton.setText(yes)
-    box.cancelButton.setText(no)
-    return box.exec() == QDialog.DialogCode.Accepted
-
-
-class FetchSingleWorker(QThread):
-    success = Signal(object)
-    failed = Signal(str)
-    log = Signal(str)
-
-    def __init__(self, province: str, city: str, county: str, sitename: str, parent=None):
-        super().__init__(parent)
-        self.province = province
-        self.city = city
-        self.county = county
-        self.sitename = sitename
-
-    def run(self):
-        try:
-            item = official.fetch_single(
-                self.province, self.city, self.county, self.sitename, log=self.log.emit
-            )
-            self.success.emit(item)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class ImportWorker(QThread):
-    log = Signal(str)
-    progress = Signal(int, int)
-    done = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(self, db_path: str, regions: list[tuple[str, str, str]], parent=None):
-        super().__init__(parent)
-        self.db_path = db_path
-        self.regions = regions
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
-
-    def run(self):
-        try:
-            stats = official.import_regions(
-                self.db_path, self.regions, self.log.emit,
-                progress=lambda i, n: self.progress.emit(i, n),
-                should_stop=lambda: self._stop,
-            )
-            self.done.emit(stats)
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-class ImportWebDialog(QDialog):
-    def __init__(self, db_path: str, parent=None):
-        super().__init__(parent)
-        self.db_path = db_path
-        self.worker: Optional[ImportWorker] = None
-        self.setWindowTitle("从官网导入新网点")
-        self.resize(760, 640)
-        apply_dialog_style(self)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(10)
-        layout.addWidget(SubtitleLabel("从官网导入新网点", self))
-        hint = CaptionLabel(
-            "每行格式：省 市 县（空格分隔，可只写省或省市）。输入 # 结束。\n"
-            "注意：如果系统中已存在该县，则跳过该县，不重复导入。", self)
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        self.text_edit = TextEdit(self)
-        self.text_edit.setPlaceholderText("江西省\n江西省 南昌市\n江西省 南昌市 东湖区\n#")
-        self.text_edit.setFixedHeight(150)
-        layout.addWidget(self.text_edit)
-
-        self.progress_label = CaptionLabel("等待开始", self)
-        layout.addWidget(self.progress_label)
-
-        self.log_view = QPlainTextEdit(self)
-        self.log_view.setReadOnly(True)
-        self.log_view.setPlaceholderText("导入日志")
-        self.log_view.setStyleSheet("font-family: Consolas, 'Microsoft YaHei UI'; font-size: 12px;")
-        layout.addWidget(self.log_view, 1)
-
-        buttons = QHBoxLayout()
-        self.start_btn = PrimaryPushButton("开始导入", self)
-        self.stop_btn = PushButton("停止", self)
-        self.close_btn = PushButton("关闭", self)
-        self.stop_btn.setEnabled(False)
-        buttons.addWidget(self.start_btn)
-        buttons.addWidget(self.stop_btn)
-        buttons.addStretch(1)
-        buttons.addWidget(self.close_btn)
-        layout.addLayout(buttons)
-
-        self.start_btn.clicked.connect(self.start_import)
-        self.stop_btn.clicked.connect(self.stop_import)
-        self.close_btn.clicked.connect(self.close)
-
-    def log(self, message: str) -> None:
-        self.log_view.appendPlainText(message)
-        bar = self.log_view.verticalScrollBar()
-        bar.setValue(bar.maximum())
-
-    def start_import(self):
-        if self.worker and self.worker.isRunning():
-            return
-        text = self.text_edit.toPlainText().strip()
-        if not text:
-            toast(self, "warning", "请输入要导入的地区")
-            return
-        regions = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or line == "#":
-                continue
-            parts = line.split()
-            if parts:
-                regions.append((
-                    parts[0],
-                    parts[1] if len(parts) >= 2 else "",
-                    parts[2] if len(parts) >= 3 else "",
-                ))
-        if not regions:
-            toast(self, "warning", "请输入有效的地区格式")
-            return
-
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.close_btn.setEnabled(False)
-        self.log_view.clear()
-        self.worker = ImportWorker(self.db_path, regions, self)
-        self.worker.log.connect(self.log)
-        self.worker.progress.connect(lambda i, n: self.progress_label.setText(f"正在处理 {i} / {n}"))
-        self.worker.done.connect(self.on_done)
-        self.worker.failed.connect(self.on_failed)
-        self.worker.start()
-
-    def stop_import(self):
-        if self.worker:
-            self.worker.stop()
-            self.stop_btn.setEnabled(False)
-            self.progress_label.setText("正在停止…")
-
-    def on_done(self, stats: dict):
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.close_btn.setEnabled(True)
-        self.progress_label.setText(f"完成：新增 {stats.get('imported', 0)} 条，跳过 {stats.get('skipped', 0)} 条")
-        parent = self.parent()
-        if parent and hasattr(parent, "refresh_table"):
-            parent.refresh_table()
-        toast(self, "success", "导入完成", f"新增 {stats.get('imported', 0)} 条网点数据")
-
-    def on_failed(self, message: str):
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.close_btn.setEnabled(True)
-        self.progress_label.setText("导入失败")
-        toast(self, "error", "导入失败", message)
-
-    def closeEvent(self, event):
-        if self.worker and self.worker.isRunning():
-            toast(self, "warning", "导入正在进行", "请先点击“停止”，等待当前请求结束")
-            event.ignore()
-            return
-        super().closeEvent(event)
+from .. import geo
+from . import theme, widgets
 
 
 class AddOfficeDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, province: str = "", city: str = "", county: str = ""):
         super().__init__(parent)
-        self.setWindowTitle("新增邮局")
-        self.resize(420, 300)
-        apply_dialog_style(self)
+        self.setWindowTitle("新增网点")
+        self.setMinimumWidth(440)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
-        layout.addWidget(SubtitleLabel("新增邮局", self))
+        layout.setSpacing(12)
+        layout.addWidget(SubtitleLabel("新增网点"))
+        layout.addWidget(CaptionLabel("手动补充官网暂未收录的网点，保存后会生成跨设备唯一标识。"))
         form = QFormLayout()
         form.setSpacing(10)
-        self.province = LineEdit(self)
-        self.city = LineEdit(self)
-        self.county = LineEdit(self)
-        self.sitename = LineEdit(self)
-        form.addRow(BodyLabel("省", self), self.province)
-        form.addRow(BodyLabel("市", self), self.city)
-        form.addRow(BodyLabel("县", self), self.county)
-        form.addRow(BodyLabel("网点名称", self), self.sitename)
+        self.province_combo = ComboBox()
+        provinces = geo.province_names() or []
+        self.province_combo.addItems(provinces)
+        if province and province in provinces:
+            self.province_combo.setCurrentText(province)
+        elif province:
+            self.province_combo.addItem(province)
+            self.province_combo.setCurrentText(province)
+        self.city_edit = QLineEdit(city)
+        self.city_edit.setPlaceholderText("如：南昌市")
+        self.county_edit = QLineEdit(county)
+        self.county_edit.setPlaceholderText("如：东湖区")
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("如：公园邮政所")
+        form.addRow("省份", self.province_combo)
+        form.addRow("城市", self.city_edit)
+        form.addRow("区县", self.county_edit)
+        form.addRow("网点名称", self.name_edit)
         layout.addLayout(form)
-        layout.addStretch(1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
-        buttons.button(QDialogButtonBox.Ok).setText("新增")
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.error_label = CaptionLabel()
+        self.error_label.setStyleSheet(f"color: {theme.palette()['red']};")
+        layout.addWidget(self.error_label)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = PushButton("取消")
+        cancel.clicked.connect(self.reject)
+        ok = PrimaryPushButton("保存")
+        ok.clicked.connect(self._validate)
+        buttons.addWidget(cancel)
+        buttons.addWidget(ok)
+        layout.addLayout(buttons)
 
-    def values(self) -> tuple[str, str, str, str]:
-        return (
-            self.province.text().strip(), self.city.text().strip(),
-            self.county.text().strip(), self.sitename.text().strip(),
-        )
+    def _validate(self) -> None:
+        if not self.name_edit.text().strip():
+            self.error_label.setText("请填写网点名称")
+            return
+        if not self.province_combo.currentText().strip():
+            self.error_label.setText("请选择省份")
+            return
+        self.accept()
+
+    def data(self) -> tuple[str, str, str, str]:
+        return (self.province_combo.currentText().strip(), self.city_edit.text().strip(),
+                self.county_edit.text().strip(), self.name_edit.text().strip())
 
 
-class SelectFieldsDialog(QDialog):
-    def __init__(self, differences: list[dict], parent=None):
+class ImageViewerDialog(QDialog):
+    def __init__(self, images: list[tuple[bytes, str]], start_index: int = 0, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("选择要更新的字段")
-        self.resize(520, 360)
-        apply_dialog_style(self)
-        self.checkboxes: list[tuple[str, CheckBox]] = []
+        self.setWindowTitle("戳卡查看")
+        self.resize(920, 720)
+        self._images = images
+        self._index = max(0, min(start_index, len(images) - 1)) if images else 0
+        self._zoom = 1.0
+        self._rotation = 0
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.addWidget(SubtitleLabel("选择要更新的字段", self))
-        for diff in differences:
-            box = CheckBox(f"{diff['field']}: {diff['current']} → {diff['official']}", self)
-            box.setChecked(True)
-            layout.addWidget(box)
-            self.checkboxes.append((diff["key"], box))
-        layout.addStretch(1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
-        buttons.button(QDialogButtonBox.Ok).setText("更新选中项")
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(8)
+        top = QHBoxLayout()
+        self.caption = StrongBodyLabel("")
+        top.addWidget(self.caption, 1)
+        for icon, tip, handler in [
+            (FluentIcon.ZOOM_OUT, "缩小", lambda: self._change_zoom(0.85)),
+            (FluentIcon.ZOOM_IN, "放大", lambda: self._change_zoom(1.18)),
+            (FluentIcon.ROTATE, "旋转", self._rotate),
+            (FluentIcon.SAVE_AS, "另存为", self._save_as),
+        ]:
+            btn = TransparentToolButton(icon)
+            btn.setToolTip(tip)
+            btn.clicked.connect(handler)
+            top.addWidget(btn)
+        layout.addLayout(top)
+        self.image_label = QLabel()
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setMinimumSize(400, 360)
+        self.image_label.setStyleSheet(f"background: {theme.palette()['surface_alt']}; border-radius: 12px;")
+        layout.addWidget(self.image_label, 1)
+        bottom = QHBoxLayout()
+        self.prev_btn = PushButton("上一张")
+        self.next_btn = PushButton("下一张")
+        self.prev_btn.clicked.connect(lambda: self._step(-1))
+        self.next_btn.clicked.connect(lambda: self._step(1))
+        self.counter = CaptionLabel("")
+        bottom.addWidget(self.prev_btn)
+        bottom.addWidget(self.next_btn)
+        bottom.addStretch(1)
+        bottom.addWidget(self.counter)
+        close_btn = PrimaryPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        bottom.addWidget(close_btn)
+        layout.addLayout(bottom)
+        self._render()
 
-    def selected(self) -> list[str]:
-        return [key for key, box in self.checkboxes if box.isChecked()]
+    def _current_pixmap(self) -> QPixmap:
+        if not self._images:
+            return QPixmap()
+        data, _ = self._images[self._index]
+        pixmap = QPixmap()
+        pixmap.loadFromData(data)
+        if self._rotation:
+            pixmap = pixmap.transformed(
+                __import__("PySide6.QtGui", fromlist=["QTransform"]).QTransform().rotate(self._rotation),
+                Qt.TransformationMode.SmoothTransformation)
+        return pixmap
+
+    def _render(self) -> None:
+        if not self._images:
+            self.caption.setText("暂无图片")
+            self.counter.setText("0 / 0")
+            return
+        _, name = self._images[self._index]
+        self.caption.setText(name)
+        self.counter.setText(f"{self._index + 1} / {len(self._images)}")
+        self.prev_btn.setEnabled(self._index > 0)
+        self.next_btn.setEnabled(self._index < len(self._images) - 1)
+        base = self._current_pixmap()
+        if base.isNull():
+            self.image_label.setText("无法解码该图片")
+            return
+        target = self.image_label.size()
+        scaled = base.scaled(max(100, int(target.width() * self._zoom)),
+                             max(100, int(target.height() * self._zoom)),
+                             Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self.image_label.setPixmap(scaled)
+
+    def _change_zoom(self, factor: float) -> None:
+        self._zoom = max(0.2, min(6.0, self._zoom * factor))
+        self._render()
+
+    def _rotate(self) -> None:
+        self._rotation = (self._rotation + 90) % 360
+        self._render()
+
+    def _step(self, delta: int) -> None:
+        new_index = self._index + delta
+        if 0 <= new_index < len(self._images):
+            self._index = new_index
+            self._zoom = 1.0
+            self._rotation = 0
+            self._render()
+
+    def _save_as(self) -> None:
+        if not self._images:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "保存图片", "stamp.jpg", "图片 (*.jpg *.png)")
+        if path:
+            with open(path, "wb") as handle:
+                handle.write(self._images[self._index][0])
+
+    def wheelEvent(self, event):  # noqa: N802
+        if event.angleDelta().y() > 0:
+            self._change_zoom(1.12)
+        elif event.angleDelta().y() < 0:
+            self._change_zoom(1 / 1.12)
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if event.key() == Qt.Key.Key_Left:
+            self._step(-1)
+        elif event.key() == Qt.Key.Key_Right:
+            self._step(1)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._render()
 
 
-class CompareDialog(QDialog):
-    def __init__(self, differences: list[dict], official_data: dict, current_data: dict,
-                 apply_callback: Callable[[list[str]], None], parent=None):
+def make_qr_pixmap(text: str, size: int = 220) -> QPixmap | None:
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=2, box_size=6)
+        qr.add_data(text)
+        qr.make(fit=True)
+        image = qr.make_image(fill_color="#0F2E26", back_color="white")
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        pixmap = QPixmap()
+        pixmap.loadFromData(buffer.getvalue())
+        return pixmap.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.FastTransformation)
+    except Exception:
+        return None
+
+
+class PairQrDialog(QDialog):
+    def __init__(self, payload: str, parent=None):
         super().__init__(parent)
-        self.differences = differences
-        self.official_data = official_data
-        self.current_data = current_data
-        self.apply_callback = apply_callback
-        self.setWindowTitle("与官网数据对比")
-        self.resize(760, 460)
-        apply_dialog_style(self)
-
+        self.setWindowTitle("扫码配对")
+        self.setMinimumWidth(340)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(10)
-        layout.addWidget(SubtitleLabel("字段对比", self))
-        layout.addWidget(CaptionLabel("以下字段与官网不一致，请选择更新方式。", self))
-
-        from PySide6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
-        table = QTableWidget(len(differences), 3, self)
-        table.setHorizontalHeaderLabels(["字段", "当前值", "官网值"])
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for row, diff in enumerate(differences):
-            table.setItem(row, 0, QTableWidgetItem(diff["field"]))
-            table.setItem(row, 1, QTableWidgetItem(diff["current"]))
-            table.setItem(row, 2, QTableWidgetItem(diff["official"]))
-        layout.addWidget(table, 1)
-
-        buttons = QHBoxLayout()
-        all_btn = PrimaryPushButton("全部更新", self)
-        some_btn = PushButton("选择更新", self)
-        cancel_btn = PushButton("取消", self)
-        buttons.addWidget(all_btn)
-        buttons.addWidget(some_btn)
-        buttons.addStretch(1)
-        buttons.addWidget(cancel_btn)
-        layout.addLayout(buttons)
-
-        all_btn.clicked.connect(lambda: self._apply(list(FIELD_NAMES.keys())))
-        some_btn.clicked.connect(self._choose)
-        cancel_btn.clicked.connect(self.reject)
-
-    def _apply(self, keys: list[str]):
-        keys = [key for key in keys if key in self.official_data]
-        if keys:
-            self.apply_callback(keys)
-        self.accept()
-
-    def _choose(self):
-        dialog = SelectFieldsDialog(self.differences, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self._apply(dialog.selected())
+        layout.addWidget(SubtitleLabel("手机扫码配对"))
+        layout.addWidget(CaptionLabel("在手机端「数据同步 → 局域网直传」中输入下方地址与配对码；\n二维码包含相同的连接信息，可复制保存。"))
+        qr_label = QLabel()
+        qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = make_qr_pixmap(payload, 240)
+        if pixmap is not None:
+            qr_label.setPixmap(pixmap)
+        else:
+            qr_label.setText("（当前环境未安装二维码库，请手动输入地址与配对码）")
+            qr_label.setWordWrap(True)
+        layout.addWidget(qr_label)
+        self.payload_label = CaptionLabel(payload)
+        self.payload_label.setWordWrap(True)
+        self.payload_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.payload_label)
+        ok = PrimaryPushButton("完成")
+        ok.clicked.connect(self.accept)
+        layout.addWidget(ok, alignment=Qt.AlignmentFlag.AlignRight)
 
 
-class ImageViewer(QDialog):
-    def __init__(self, pixmap: QPixmap, info: dict, parent=None):
+class SyncPreviewDialog(QDialog):
+    def __init__(self, report: dict, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"{info.get('sitename', '戳记图片')} - 戳记图片")
-        self.resize(1000, 820)
-        apply_dialog_style(self)
+        self.setWindowTitle("导入预览")
+        self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(8)
-
-        form = QFormLayout()
-        form.addRow(BodyLabel("省", self), BodyLabel(info.get("province") or "-", self))
-        form.addRow(BodyLabel("市", self), BodyLabel(info.get("city") or "-", self))
-        form.addRow(BodyLabel("县", self), BodyLabel(info.get("county") or "-", self))
-        form.addRow(BodyLabel("网点名称", self), BodyLabel(info.get("sitename") or "-", self))
-        layout.addLayout(form)
-
-        self.scroll = QScrollArea(self)
-        self.scroll.setWidgetResizable(True)
-        self.image_label = QLabel(self)
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        if not pixmap.isNull():
-            screen = self.screen()
-            if screen:
-                size = screen.availableGeometry().size()
-                pixmap = pixmap.scaled(size.width() - 160, size.height() - 260,
-                                       Qt.AspectRatioMode.KeepAspectRatio,
-                                       Qt.TransformationMode.SmoothTransformation)
-            self.image_label.setPixmap(pixmap)
-        else:
-            self.image_label.setText("图片加载失败")
-        self.scroll.setWidget(self.image_label)
-        layout.addWidget(self.scroll, 1)
-
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(10)
+        manifest = report.get("manifest") or {}
+        layout.addWidget(SubtitleLabel("同步包预览"))
+        layout.addWidget(CaptionLabel(
+            f"来自 {manifest.get('device_name') or '未知设备'} · 导出于 {widgets.format_time(manifest.get('exported_at', ''))}"
+            f" · 格式 v{manifest.get('version', '?')}"
+            + (" · 增量包" if manifest.get("incremental_since") else "")
+        ))
+        grid = QFormLayout()
+        grid.setSpacing(8)
+        for title, block in (("网点", report.get("offices", {})), ("跑戳记录", report.get("postmarks", {})),
+                             ("戳图", report.get("images", {}))):
+            grid.addRow(f"{title}：", BodyLabel(
+                f"新增 {block.get('added', 0)} · 更新 {block.get('updated', 0)} · "
+                f"删除 {block.get('deleted', 0)} · 跳过 {block.get('skipped', 0)}"
+            ))
+        conflicts = report.get("conflicts", 0)
+        resolved = report.get("conflicts_resolved", 0)
+        grid.addRow("同时刻冲突：", BodyLabel(f"{conflicts} 项（按设备号确定性裁决 {resolved} 项）"))
+        layout.addLayout(grid)
+        layout.addWidget(CaptionLabel("确认后将先自动备份当前数据库，再在一个事务内完成合并；失败会自动回滚。"))
         buttons = QHBoxLayout()
-        self.full_btn = PushButton("全屏查看", self)
-        close_btn = PrimaryPushButton("关闭", self)
-        buttons.addWidget(self.full_btn)
         buttons.addStretch(1)
-        buttons.addWidget(close_btn)
+        cancel = PushButton("取消")
+        cancel.clicked.connect(self.reject)
+        ok = PrimaryPushButton("确认合并")
+        ok.clicked.connect(self.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(ok)
         layout.addLayout(buttons)
-        self.full_btn.clicked.connect(self.toggle_fullscreen)
-        close_btn.clicked.connect(self.close)
-
-    def toggle_fullscreen(self):
-        if self.isFullScreen():
-            self.showNormal()
-            self.resize(1000, 820)
-            self.full_btn.setText("全屏查看")
-        else:
-            self.showFullScreen()
-            self.full_btn.setText("退出全屏")
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
-            self.toggle_fullscreen()
-        elif event.key() == Qt.Key.Key_F11:
-            self.toggle_fullscreen()
-        elif event.key() == Qt.Key.Key_Q:
-            self.close()
-        super().keyPressEvent(event)
