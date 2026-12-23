@@ -1,43 +1,54 @@
-# 正式签发与发布
+# 构建、签名与发布（v3.0.0）
 
-## 本机签名材料（严禁提交）
+## 本机签名材料（严禁提交，均在 .gitignore 中）
 
-- Android keystore：android/keystore/stampalbum-release.jks
-- Android 配置：android/keystore.properties
-- PC 自签名证书：pc/signing/stampalbum-codesign.pfx（及 .key/.crt）
-- PC 配置：pc/signing.properties
-- Gitee 令牌：secrets/gitee_token.txt
+- Android keystore：`android/keystore/stampalbum-release.jks`；配置 `android/keystore.properties`
+- PC 自签名证书：`pc/signing/stampalbum-codesign.pfx`（及 .key/.crt）；配置 `pc/signing.properties`
+- Gitee 令牌：`secrets/gitee_token.txt`
 
-以上路径均已写入 .gitignore。请离线备份 keystore 与密码；丢失后无法覆盖安装升级。
+请离线备份 keystore 与密码；丢失后无法覆盖安装升级。
 
-## 签名主体
+## 版本号
 
-- Android：CN=刘纪彤, O=StampAlbum, C=CN；alias stampalbum；RSA 4096；有效期 25 年。
-- PC：CN=刘纪彤, O=StampAlbum, C=CN；OpenSSL 自签名；有效期 5 年；SHA-256 时间戳。
-
-PC 证书是自签名，证书链不会被 Windows 公共信任，SmartScreen 可能提示未知发布者；如需公共信任请购买代码签名证书后替换 pc/signing.properties。
+- PC：`pc/app/config.py` → `APP_VERSION = "3.0.0"`，`SYNC_FORMAT_VERSION = 2`
+- Android：`android/app/build.gradle.kts` → `versionCode = 3`，`versionName = "3.0.0"`
 
 ## 构建
 
-Android Release（已配置 signingConfigs，读取 android/keystore.properties）：
+Android Release（自动读取 `android/keystore.properties` 签名）：
 
-    cd android
-    gradle assembleRelease
+    New-Item -ItemType Junction -Path C:\stamp_ascii -Target E:\集邮管理系统\StampAlbum   # 可选：英文路径便于跑单测
+    cd C:\stamp_ascii\android
+    gradle testDebugUnitTest assembleDebug assembleRelease --offline
     # app/build/outputs/apk/release/app-release.apk
+    # app/build/outputs/apk/debug/app-debug.apk
 
-PC：
+PC（D:\Python\Python314，已安装 PySide6 / QFluentWidgets / PyInstaller）：
 
-    python pc/build.py
-    # dist/邮戳集邮册.exe
+    cd E:\集邮管理系统\StampAlbum
+    D:\Python\Python314\python.exe pc\build.py
+    # dist/邮戳集邮册.exe（已内置 china_regions.json）
 
-PC 签名：
+PC 签名（可选，自签名）：
 
     signtool sign /fd SHA256 /f pc/signing/<cert>.pfx /p <password> ^
       /tr http://timestamp.digicert.com /td SHA256 dist/<asset>.exe
 
+## 测试
+
+PC（必须禁用 pytest 第三方插件自动加载）：
+
+    cd E:\集邮管理系统\StampAlbum
+    $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
+    D:\Python\Python314\python.exe -m pytest tests -q
+
+Android：
+
+    gradle testDebugUnitTest    # 8 项 JVM 单测
+
 ## 发布
 
-- 版本：2.0.1，标签 v2.0.1。
-- GitHub Release 资产：StampAlbum-2.0.1-PC.exe、StampAlbum-2.0.1-Android.apk、SHA256SUMS.txt。
-- Gitee Release 资产同上；Gitee 单附件大小有限制，如 exe 超限则至少上传 APK 与校验文件。
+- 版本：3.0.0，标签 `v3.0.0`。
+- Release 资产：`StampAlbum-3.0.0-PC.exe`、`StampAlbum-3.0.0-Android.apk`、`SHA256SUMS.txt`。
+- 远程仓库：`origin` 为 GitHub（SSH），`gitee` 为 https://gitee.com/liujitong/StampAlbum.git（HTTPS）。
 - 数据库、备份、同步包、keystore、pfx、令牌不得上传。

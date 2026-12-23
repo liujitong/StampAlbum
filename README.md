@@ -1,29 +1,47 @@
-# 邮戳集邮册（StampAlbum）
+# 邮戳集邮册（StampAlbum）v3.0
 
-集邮网点与跑戳记录管理系统的第二版。保留旧版全部功能，PC 端改为 PySide6 + QFluentWidgets 的 Fluent Design 界面，安卓端使用 Kotlin + Jetpack Compose Material 3，双端通过 zip 快照对齐数据。
+集邮网点与跑戳记录管理系统第三版：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致；新增工作台、官网更新中心、邮戳地图、统一数据同步页（同步包 + 局域网直传）与备份体检。
 
-- PC：Windows，PySide6 6.11 + QFluentWidgets 1.11（Fluent Design，浅色/深色）
-- 安卓：Android 8.0+（minSdk 26），Jetpack Compose + Material 3
-- 数据库：SQLite，沿用旧版三张表 PostOfficeInformation / Postmark / Image
-- 同步：zip 快照，UID + 最后修改时间合并，软删除，导入前预览与自动备份
+- **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
+- **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
+- **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / SyncLog，旧库自动升级到 schema v3
+- **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图），双端互通
+- **地图**：高德免 Key 瓦片底图 + 内置全国 34 省 / 369 市 / 2840 区县离线定位，零配置可用
+
+## v3.0 亮点
+
+| 需求 | 落地 |
+| --- | --- |
+| 现代界面 | PC 工作台 / 地图 / 更新中心 / 同步页全新设计；安卓 Material 3 Expressive 品牌主题（青绿 + 朱砂 + 暖纸）、新底部导航；调研依据见 [docs/design-research.md](docs/design-research.md) |
+| 同步与局域网合一 | PC 与安卓均为同一「数据同步」页，分段切换「同步包 / 局域网直传」；局域网 v2 支持自动发现、ETag 304、gzip、HMAC、戳图传输、智能双向合并 |
+| 官网数据更新 | 废弃粘贴文本导入，改为「官网更新中心」：按省/市勾选、1–8 并发、抓取并发 + 写库串行、add/smart/full 三种模式、试运行、后台运行与停止、结果/日志/历史、月度定时（安卓 AlarmManager 后台唤醒） |
+| 地图 | 高德免 Key 矢量/卫星瓦片、离线区县近似定位、收藏/完成着色、只看收藏、高德导航；可选自备高德 Key 精确定位，PC 支持拖动校准 |
+| 体验与安全 | 全字段搜索、状态筛选、收藏、成就徽章、备份/体检/孤儿清理、WAL、导入前自动备份、zip 白名单与大小校验、PIN 5 次锁定 60 秒、写操作签名 |
+| 双端一致 | 功能对照见 [docs/feature-parity.md](docs/feature-parity.md)；同步包与局域网协议完全互通 |
+| 测试与留痕 | PC pytest 45 项、安卓 JVM 单测 8 项全部通过；Git 分主题提交留痕 |
+
+完整变更见 [docs/v3-changelog.md](docs/v3-changelog.md)。
 
 ## 目录
 
     StampAlbum/
     ├─ pc/                 PC 端（PySide6 + Fluent）
     │  ├─ main.py
-    │  ├─ app/             配置、数据库迁移、数据访问、官网接口、同步、界面
+    │  ├─ app/             配置、数据库、仓储、地图、官网更新、同步、局域网、备份、界面
+    │  ├─ app/data/        china_regions.json（省市区县中心点）
     │  ├─ resources/       应用图标
     │  └─ build.py         PyInstaller 打包
     ├─ android/            安卓端（Kotlin + Compose Material 3）
-    ├─ data/               本地数据库（私有数据，已被 .gitignore 排除）
-    ├─ backups/            导入前自动备份（私有数据，已被排除）
-    ├─ docs/               同步格式与功能对照
-    └─ .github/workflows/  PC / 安卓自动构建
+    ├─ tests/              PC pytest 测试套件
+    ├─ scripts/            build_regions.py 生成区县中心点数据
+    ├─ data/               本地数据库（私有数据，已排除）
+    ├─ backups/            自动备份（私有数据，已排除）
+    ├─ docs/               设计调研、功能对照、协议、地图、发布文档
+    └─ .github/workflows/  CI
 
 ## 私有数据声明
 
-data/、backups/、*.db、*.zip 只用于本机测试，不会提交或上传。仓库中不包含任何网点、跑戳或戳图数据；安卓端首次运行是空库，需要通过同步包从 PC 导入。
+`data/`、`backups/`、`*.db`、`*.zip`、keystore、签名证书、令牌只用于本机，不会提交或上传。仓库不含任何网点、跑戳或戳图数据；安卓端首次运行为空库，可从 PC 通过同步包或局域网直传导入，也可直接在「官网更新中心」抓取。
 
 ## 快速开始（PC）
 
@@ -31,95 +49,78 @@ data/、backups/、*.db、*.zip 只用于本机测试，不会提交或上传。
     python -m pip install -r requirements.txt
     python main.py
 
-首次启动会在 data/Post.db 创建空库；旧版 E:\集邮管理系统\Post.db 原文件与本目录 data/Post.db 工作副本相互独立。可在“设置”中切换数据库文件，切换后重启生效。
+首次启动会在 `data/Post.db` 创建空库；已有旧库直接选择即可自动升级。可在「设置」中切换数据库路径。
 
-已有旧库升级：直接选择旧版 Post.db，程序会原地追加 UID、UpdatedAt、DeletedAt 列，并建立索引；旧版程序仍可打开升级后的库（会忽略新增列）。
+运行测试（注意需要禁用第三方 pytest 插件自动加载，避免本机无关插件依赖冲突）：
 
-打包 exe：
+    $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
+    D:\Python\Python314\python.exe -m pytest tests -q
+
+打包 exe（已内置 `china_regions.json`）：
 
     python pc/build.py
-    # 输出 dist/邮戳集邮册.exe
-    # 将 data/Post.db 放到 exe 同目录的 data 文件夹
+    # 输出 dist/邮戳集邮册.exe；data/Post.db 放在 exe 同目录 data 文件夹
 
 ## 快速开始（安卓）
 
-环境：JDK 21、Android SDK Platform 37、Build-Tools 36、Gradle 9.5。项目使用 AGP 9.3.2 的内置 Kotlin 支持。
+环境：JDK 21、Android SDK Platform 37、Build-Tools 36、Gradle 9.5（AGP 9.3.2 内置 Kotlin）。
 
     cd android
-    gradle assembleDebug        # 或使用 Android Studio 打开 android/ 目录
-    # APK: app/build/outputs/apk/debug/app-debug.apk
+    gradle assembleDebug          # 或 gradle assembleRelease（读取 keystore.properties 正式签名）
+    gradle testDebugUnitTest      # JVM 单元测试（GeoMath / 协议 HMAC）
 
-本机项目路径含中文时，AGP 需要 android.overridePathCheck=true（已写入 gradle.properties）。CI 使用 ASCII 路径不受影响。
+> **Windows 中文路径提示**：Gradle 9 的测试工作进程在项目路径含中文时（如 `E:\集邮管理系统\...`）会出现 `ClassNotFoundException`（编译与打包不受影响）。运行单测时可先建立英文路径联接再执行：
+>
+>     New-Item -ItemType Junction -Path C:\stamp_ascii -Target E:\集邮管理系统\StampAlbum
+>     cd C:\stamp_ascii\android
+>     gradle testDebugUnitTest
+>
+> `assembleDebug / assembleRelease` 在中文路径下可直接运行（`android.overridePathCheck=true` 已写入 `gradle.properties`）。
 
-首次使用：PC 端“数据同步 → 导出”，勾选“压缩图片”可把 400MB+ 的原图压到约 25MB；把 zip 传到手机，安卓端“同步 → 选择同步包 → 预览 → 应用导入”。反方向同理。
+## 官网更新中心
 
-## 双端数据对齐
+1. 打开「官网更新中心」，勾选要更新的省份（可展开只选部分城市）；首次使用可点「已导入省份」或「全国」。
+2. 选择模式：**智能**（推荐，新增 + 只更新变化字段）、**仅新增**、**全量核对**（并把本区域未返回的存量网点标记「（疑似撤销）」，不删除，供人工复核）。
+3. 设置并发（1–8）、可先开「试运行」看统计；点「开始后台更新」。任务在后台运行，可切换页面，随时可停止。
+4. 在「月度自动更新」中设置每月执行日与时间、范围（只更新已导入省份 / 全国）。安卓通过 AlarmManager 后台唤醒，PC 在应用运行期间检查到期并补跑。
+5. 数据来源为中国邮政官网网点查询接口；请合理设置并发，更新失败不会影响本地数据。
 
-1. 导出包含 manifest.json、网点/跑戳/图片 JSONL 和图片文件。
-2. 导入先做只读预览，显示新增/更新/删除数量；确认后事务写入，失败回滚。
-3. 按 UID 匹配；同一记录以 UpdatedAt（UTC，毫秒）较新的一方为准。两台设备同时修改同一记录时后保存者胜出。
-4. 删除是软删除（DeletedAt），会随同步包传播；重复导入不会重复插入图片。
-5. 导入前默认备份到 backups/（PC）或应用私有 files/backups/（安卓）。
+## 数据同步（同一页面）
 
-格式细节见 docs/sync-format.md。
+- **同步包**：导出（可选压缩图片、可选仅导出自某时间之后的增量）→ 通过任意方式传到另一设备 → 导入页「预览」查看新增/更新/删除数量 → 「应用」。导入前自动备份；包内每个文件校验 SHA-256。
+- **局域网直传**（同一 Wi-Fi）：
+  1. PC 端「数据同步 → 局域网直传」启动服务，显示地址、6 位配对码与二维码；
+  2. 安卓端同一页面点「自动发现」或手动输入电脑 IP，输入配对码；
+  3. 点「一键同步」：拉取 PC 较新数据与缺失戳图，并推送手机较新数据，完成后显示报告。
 
-## 局域网互传（同一 Wi-Fi）
+协议细节见 [docs/lan-sync.md](docs/lan-sync.md)，同步包格式见 [docs/sync-format.md](docs/sync-format.md)。防火墙首次提示请允许专用网络；公共 Wi-Fi 若开启 AP 隔离，请改用手动 IP 或同步包。
 
-电脑和手机在同一 Wi-Fi 时，可不出文件直接对比文字字段：
+## 邮戳地图
 
-1. 电脑打开左侧导航“局域网互传”，点击“启动互传服务”，记下地址和 6 位配对码。
-2. 手机打开“数据同步 → 局域网互传”，自动发现电脑或手动输入电脑 IP，输入配对码。
-3. 手机会列出所有差异：网点字段（省/市/县/名称/邮编/金融/地址/电话/营业时间/名称后缀）与已有跑戳记录（日戳/景戳/备注/详情）。
-4. 每个字段可选“不传 / 电脑→手机 / 手机→电脑”；也可用“全部电脑→手机”“全部手机→电脑”批量选择。
-5. 点击“应用互传”：先提交手机→电脑的字段，再写入电脑→手机的字段；两端更新时间都会刷新，后续同步包按最后修改时间处理。
+- 默认零配置：高德免 Key 瓦片（矢量 / 卫星）+ 内置区县中心点离线定位（精度 county / city / province）。
+- 可在设置中填写自备的高德 Web 服务 Key 以启用精确地理编码（可选）；PC 端支持拖动标记手动校准。
+- 详见 [docs/map.md](docs/map.md)。
 
-仅电脑有的网点可选“复制到手机”，仅手机有的网点可选“上传到电脑”。
-限制：只同步文字字段，戳图请用同步包；局域网 HTTP 没有 TLS，配对码只用于防止误连，请只在可信 Wi-Fi 使用。
-防火墙首次拦截时请允许“专用网络”访问；自动发现失败时手动填写电脑 IP（端口 8765）。
+## 目录文档
 
-## 功能对照与旧版修正
-
-完整清单见 docs/feature-parity.md。要点：
-
-- 网点检索、省/市/县三级联动、分页、状态底色、详情编辑、新增/删除
-- 从官网批量导入（县已存在则跳过）、单条下载并字段级对比更新、未查到可标记疑似撤销
-- 日戳/景戳状态、备注、景戳详情
-- 戳图上传/删除/查看、戳卡画廊分页与全屏
-- 跑戳统计（日戳/景戳/未集）、完成度统计（省市县筛选、卡片、彩色明细）
-- 数据同步、导入预览、自动备份、浅色/深色主题
-- 同一 Wi-Fi 下的局域网互传：逐字段选择“电脑→手机”或“手机→电脑”，不需要先导出文件
-
-对旧实现的修正（不改变功能语义）：
-
-- 启用外键约束：旧版删除网点时实际不会级联，库中留下 26 条孤儿跑戳与 1 张 2MB 孤儿图片；新版删除改为软删除并级联标记，统计排除孤儿。
-- 跨设备主键冲突：保留自增 ID，新增全局 UID，解决两台设备合并时 ID 冲突。
-- 集邮状态列：旧版 hideColumn(11) 把状态列隐藏了；新版正常显示，可切换“精简列/全部列”。
-- 保存后保持选中：旧版保存后 refresh_table() 清空 current_post_id，随后定位无效；新版按 ID 重新定位。
-- 网络请求移入后台线程：旧版官网查询期间界面卡死且先弹阻塞提示；新版使用 QThread / 协程，带进度与日志。
-- 下拉框数据：迁移到 QFluentWidgets 时 addItem(text, value) 的第二个参数是图标，会导致 currentData() 为空；新版使用 userData=value。
-- 统计一致性：完成度与跑戳统计只统计未删除网点及其有效记录。
-- 图片校验：迁移时为图片补 SHA256，同步包按 UID + SHA 校验，重复导入不重复插入。
-
-## 下载
-
-- GitHub Release：https://github.com/liujitong/StampAlbum/releases/tag/v2.0.1
-- Gitee Release：https://gitee.com/liujitong/StampAlbum/releases/tag/v2.0.1
-
-资产：StampAlbum-2.0.1-PC.exe（64MB，自签名）、StampAlbum-2.0.1-Android.apk（12MB，正式签名）、SHA256SUMS.txt。
-
-2.0.1 修复：安卓画廊读取超过 2MB 的原图时触发 SQLiteBlobTooBigException 闪退；改为分块读取大图并按可见顺序渐进加载缩略图。PC 局域网互传新增网卡选择，多网卡时默认选择 WLAN，可手动切换。
+- [docs/design-research.md](docs/design-research.md) — 界面、同步、并发、地图与集邮需求调研
+- [docs/v3-changelog.md](docs/v3-changelog.md) — 3.0.0 更新日志
+- [docs/feature-parity.md](docs/feature-parity.md) — PC 与安卓功能对照
+- [docs/sync-format.md](docs/sync-format.md) — 同步包 v2 格式
+- [docs/lan-sync.md](docs/lan-sync.md) — 局域网直传 v2 协议
+- [docs/map.md](docs/map.md) — 地图与定位方案
+- [docs/release.md](docs/release.md) — 构建、签名与发布流程
 
 ## 版本管理
 
 - GitHub：https://github.com/liujitong/StampAlbum
 - Gitee：https://gitee.com/liujitong/StampAlbum
 
-仓库只包含源码、图标与文档；数据库、备份、同步包、构建产物均被 .gitignore 排除。
-
 ## 已知限制
 
-- 安卓端不内置数据，必须先从 PC 导入同步包。
-- 图片压缩导出只影响同步包内的副本，不改动本机原图；重新导入后该副本会成为对应记录的新版本。
-- 两台设备时钟偏差较大时，“最后修改时间优先”可能不符合直觉，建议开启系统自动对时。
-- Android Release APK 使用项目本地 keystore 签名；PC exe 使用自签名 Authenticode 证书签名。自签名证书不会获得 Windows 公共信任，SmartScreen 仍可能提示“未知发布者”。
-- 局域网互传需要同一网段且允许 8765/TCP 与 8766/UDP；部分企业 Wi-Fi 会隔离客户端。
+- 安卓端不内置网点数据；首次使用请从 PC 同步或直接使用官网更新中心。
+- 离线定位为区县级近似（同区县内为确定性微偏移），不代表真实门牌位置。
+- 局域网 HTTP 无 TLS，配对码与签名用于防误连与防篡改，请只在可信 Wi-Fi 使用；服务仅 PC 端监听。
+- 图片压缩导出只影响同步包内副本，不改动本机原图。
+- 两台设备时钟偏差较大时「最后修改时间优先」可能不符合直觉，建议开启自动对时。
+- PC exe 为自签名证书，SmartScreen 可能提示未知发布者；Android Release APK 使用项目本地 keystore 正式签名。
