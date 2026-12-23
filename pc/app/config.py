@@ -7,8 +7,8 @@ import sys
 from pathlib import Path
 
 APP_NAME = "邮戳集邮册"
-APP_VERSION = "2.0.1"
-SYNC_FORMAT_VERSION = 1
+APP_VERSION = "3.0.0"
+SYNC_FORMAT_VERSION = 2
 
 
 def app_root() -> Path:
@@ -21,6 +21,21 @@ def app_root() -> Path:
 def resource_path(name: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", app_root()))
     candidates = [base / "resources" / name, base / name, app_root() / "pc" / "resources" / name]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
+def bundled_data_path(name: str) -> Path:
+    """读取随程序分发的数据文件（如省市区县中心点）。"""
+    base = Path(getattr(sys, "_MEIPASS", app_root()))
+    candidates = [
+        Path(__file__).resolve().parent / "data" / name,
+        base / "app" / "data" / name,
+        base / "data" / name,
+        app_root() / "pc" / "app" / "data" / name,
+    ]
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -45,10 +60,34 @@ def settings_path() -> Path:
     return folder / "settings.json"
 
 
+def cache_root() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or (Path.home() / ".cache"))
+    folder = base / "StampAlbum" / "cache"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def backups_dir() -> Path:
+    folder = app_root() / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
 DEFAULT_SETTINGS = {
     "db_path": "",
     "theme": "light",
     "page_size": 20,
+    "font_scale": 100,
+    "map_style": "vector",
+    "amap_key": "",
+    "update_concurrency": 4,
+    "update_mode": "smart",
+    "auto_update_enabled": False,
+    "auto_update_day": 1,
+    "auto_update_hour": 3,
+    "auto_update_scope": "imported",
+    "window_geometry": "",
+    "lan_port": 8765,
 }
 
 
@@ -68,6 +107,8 @@ def load_settings() -> dict:
 def save_settings(data: dict) -> None:
     try:
         payload = {k: data.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
-        settings_path().write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = settings_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(settings_path())
     except Exception:
         pass

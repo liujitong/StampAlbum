@@ -1,385 +1,871 @@
-"""局域网互传：PC 作为 HTTP 服务端，手机在同一 Wi-Fi 下拉取差异并选择覆盖方向。"""
+"""局域网直传服务 v2（HTTP/1.1 + gzip + 长连接 + PIN 配对 + HMAC 签名）。
+
+相比 v1：
+- 快照默认 gzip 压缩，支持 ETag/304（数据未变化时零传输）
+- 保持 HTTP/1.1 长连接，减少握手开销
+- 配对 PIN 失败限流（60 秒内 5 次错误锁定），令牌 12 小时过期，可随时轮换 PIN 使旧令牌失效
+- 写操作必须携带 X-Auth + X-Sign（HMAC-SHA256），请求体大小限制，字段白名单
+- 支持戳图按需传输（清单 + 单张二进制 + SHA-256 校验），只补缺失图片
+- UDP 8766 自动发现
+"""
 from __future__ import annotations
 
+import gzip
+import hashlib
+import hmac
+import ipaddress
 import json
 import secrets
 import socket
-import sqlite3
 import threading
 import time
+import uuid
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from typing import Callable, Optional
+from urllib.parse import urlparse
 
+from . import repo
 from .config import APP_VERSION
-from .db import connect, device_name, utc_now
+from .db import connect, device_id, device_name, get_meta, utc_now
 
-LAN_PORT = 8765
+PROTOCOL_VERSION = 2
+DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766
-DISCOVERY_MAGIC = b"STAMPALBUM_DISCOVER"
-
-OFFICE_KEYS = {
-    "province": "Province", "city": "City", "county": "County", "sitename": "Sitename",
-    "zipcode": "ZipCode", "jinrong": "Jinrong", "address": "Address", "phone": "Phone",
-    "time": "Time", "site_suffix": "SiteSuffix",
-}
-POSTMARK_KEYS = {
-    "status_ri": "Status_ri", "status_jing": "Status_jing",
-    "note": "Note", "jing_information": "JingInformation",
-}
+DISCOVERY_MAGIC = b"STAMPALBUM_DISCOVER_V2"
+TOKEN_TTL_SECONDS = 12 * 3600
+MAX_APPLY_BODY = 16 * 1024 * 1024
+MAX_IMAGE_BODY = 60 * 1024 * 1024
+MAX_HANDSHAKE_BODY = 8192
+PIN_MAX_FAILURES = 5
+PIN_LOCK_SECONDS = 60.0
+FEATURES = ["snapshot-gzip", "etag", "images", "smart-merge", "hmac"]
 
 
-def lan_addresses() -> list[tuple[str, str]]:
-    """返回 (网卡名称, IPv4)，优先无线网卡。"""
-    result: list[tuple[str, str]] = []
+def new_pin() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def sign_body(token: str, body: bytes) -> str:
+    return hmac.new(token.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+def _sanitize_text(value, max_len: int = 500):
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return str(value)[:max_len]
+
+
+def _office_dict(row) -> dict:
+    return {
+        "uid": row["UID"], "province": row["Province"], "city": row["City"],
+        "county": row["County"], "sitename": row["Sitename"],
+        "zipcode": row["ZipCode"], "jinrong": row["Jinrong"], "address": row["Address"],
+        "phone": row["Phone"], "time": row["Time"], "site_suffix": row["SiteSuffix"],
+        "update_time": row["Update_time"], "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
+        "deleted_at": row["DeletedAt"], "latitude": row["Latitude"], "longitude": row["Longitude"],
+        "geo_precision": row["GeoPrecision"], "favorite": int(row["Favorite"] or 0),
+    }
+
+
+def _pm_dict(row) -> dict:
+    return {
+        "uid": row["UID"], "office_uid": row["PostOfficeUID"],
+        "status_ri": int(row["Status_ri"] or 0), "note": row["Note"],
+        "status_jing": int(row["Status_jing"] or 0), "jing_information": row["JingInformation"],
+        "update_time": row["Update_time"], "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
+        "deleted_at": row["DeletedAt"],
+    }
+
+
+def data_version(conn) -> str:
+    parts = []
+    for table in ("PostOfficeInformation", "Postmark", "ImageMeta"):
+        row = conn.execute(
+            f'SELECT COUNT(*), COALESCE(MAX("UpdatedAt"), ""), COALESCE(SUM(LENGTH(COALESCE("UpdatedAt", ""))), 0), '
+            f'COALESCE(SUM(COALESCE("UpdatedAt" = "" OR "UpdatedAt" IS NULL, 0)), 0) FROM "{table}"'
+        ).fetchone()
+        parts.append("|".join(str(x) for x in row))
+    return hashlib.sha256(";".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def build_snapshot(conn, include_images: bool = True) -> dict:
+    device = get_meta(conn, "device_id") or device_id(conn)
+    name = get_meta(conn, "device_name") or device_name()
+    offices = [_office_dict(r) for r in conn.execute('SELECT * FROM "PostOfficeInformation" ORDER BY "ID"').fetchall()]
+    postmarks = [_pm_dict(r) for r in conn.execute('SELECT * FROM "Postmark" ORDER BY "PostOfficeID"').fetchall()]
+    images = []
+    if include_images:
+        # 只查元数据，不加载大字段 img；LENGTH(img) 在 SQLite 内计算，避免把几百 MB 图片读进内存
+        rows = conn.execute(
+            'SELECT "UID", "PostOfficeUID", "SHA256", "Size" AS size, "UpdatedAt", "DeletedAt", '
+            '"HasBlob" AS has_blob FROM "ImageMeta" ORDER BY "UID"'
+        ).fetchall()
+        for row in rows:
+            if not row["UID"]:
+                continue
+            images.append({
+                "uid": row["UID"], "office_uid": row["PostOfficeUID"], "sha256": row["SHA256"],
+                "size": int(row["size"] or 0),
+                "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
+                "deleted_at": row["DeletedAt"], "has_blob": bool(row["has_blob"]),
+            })
+    return {
+        "protocol": PROTOCOL_VERSION, "app": "StampAlbum", "app_version": APP_VERSION,
+        "device_id": device, "device_name": name, "server_time": utc_now(),
+        "version": data_version(conn),
+        "offices": offices, "postmarks": postmarks, "images": images,
+    }
+
+
+_OFFICE_FIELDS = [
+    "province", "city", "county", "sitename", "zipcode", "jinrong", "address", "phone",
+    "time", "site_suffix", "update_time", "updated_at", "deleted_at",
+    "latitude", "longitude", "geo_precision", "favorite",
+]
+
+
+def _differs(item: dict, local) -> bool:
+    pairs = [
+        ("province", "Province"), ("city", "City"), ("county", "County"), ("sitename", "Sitename"),
+        ("zipcode", "ZipCode"), ("jinrong", "Jinrong"), ("address", "Address"), ("phone", "Phone"),
+        ("time", "Time"), ("site_suffix", "SiteSuffix"), ("latitude", "Latitude"),
+        ("longitude", "Longitude"), ("geo_precision", "GeoPrecision"),
+    ]
+    for key, column in pairs:
+        a = item.get(key)
+        b = local[column]
+        if (a if a is not None else "") != (b if b is not None else ""):
+            return True
+    return int(item.get("favorite") or 0) != int(local["Favorite"] or 0)
+
+
+def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -> dict:
+    """应用客户端提交的变更列表（仅接受字段白名单；时间新者胜，同毫秒按设备 ID 确定性裁决）。"""
+    if not isinstance(payload, dict):
+        raise ValueError("payload 必须是 JSON 对象")
+    remote_device = str(payload.get("device_id") or "")
+    offices = payload.get("offices") or []
+    postmarks = payload.get("postmarks") or []
+    images = payload.get("images") or []
+    if not isinstance(offices, list) or not isinstance(postmarks, list) or not isinstance(images, list):
+        raise ValueError("offices/postmarks/images 必须是数组")
+    if len(offices) + len(postmarks) + len(images) > 60000:
+        raise ValueError("单次同步条目过多")
+    stats = {"offices": {"added": 0, "updated": 0, "skipped": 0},
+             "postmarks": {"added": 0, "updated": 0, "skipped": 0},
+             "images": {"added": 0, "updated": 0, "skipped": 0}}
+    conn = connect(db_path)
+    conn.isolation_level = None
     try:
-        import psutil
-        for name, addresses in psutil.net_if_addrs().items():
-            for address in addresses:
-                if address.family == socket.AF_INET:
-                    ip = address.address
-                    if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
-                        result.append((name, ip))
+        if server_device is None:
+            server_device = get_meta(conn, "device_id")
+        conn.execute("BEGIN IMMEDIATE")
+        office_by_uid = {}
+        for row in conn.execute('SELECT * FROM "PostOfficeInformation"').fetchall():
+            if row["UID"]:
+                office_by_uid[row["UID"]] = row
+        natural = {}
+        for row in office_by_uid.values():
+            if not row["DeletedAt"]:
+                natural[(row["Province"], row["City"], row["County"], row["Sitename"])] = row["UID"]
+        now = utc_now()
+        today = date.today().isoformat()
+
+        for raw in offices:
+            if not isinstance(raw, dict):
+                continue
+            item = {key: raw.get(key) for key in _OFFICE_FIELDS}
+            for key in ("province", "city", "county", "sitename", "zipcode", "jinrong", "address",
+                        "phone", "time", "site_suffix", "geo_precision"):
+                item[key] = _sanitize_text(item.get(key), 300)
+            uid = str(raw.get("uid") or "")
+            if not uid:
+                key = (item["province"], item["city"], item["county"], item["sitename"])
+                uid = natural.get(key) or ""
+                if not uid and not item.get("deleted_at"):
+                    uid = uuid.uuid4().hex
+            if not uid:
+                stats["offices"]["skipped"] += 1
+                continue
+            item["uid"] = uid
+            incoming_ts = str(item.get("updated_at") or "0000-01-01T00:00:00.000Z")[:40]
+            local = office_by_uid.get(uid)
+            if local is not None:
+                local_ts = local["UpdatedAt"] or "0000-01-01T00:00:00.000Z"
+                wins = incoming_ts > local_ts
+                if incoming_ts == local_ts and _differs(item, local) and remote_device > (server_device or ""):
+                    wins = True
+                if wins:
+                    try:
+                        fav = 1 if int(item.get("favorite") or 0) else 0
+                    except (TypeError, ValueError):
+                        fav = 0
+                    conn.execute(
+                        'UPDATE "PostOfficeInformation" SET "Province"=?, "City"=?, "County"=?, "Sitename"=?, '
+                        '"ZipCode"=?, "Jinrong"=?, "Address"=?, "Phone"=?, "Time"=?, "SiteSuffix"=?, '
+                        '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "Latitude"=?, "Longitude"=?, '
+                        '"GeoPrecision"=?, "Favorite"=? WHERE "ID"=?',
+                        (item["province"], item["city"], item["county"], item["sitename"], item["zipcode"],
+                         item["jinrong"], item["address"], item["phone"], item["time"], item["site_suffix"],
+                         item["update_time"] or today, incoming_ts, item["deleted_at"], item["latitude"],
+                         item["longitude"], item["geo_precision"], fav, local["ID"]),
+                    )
+                    stats["offices"]["updated"] += 1
+                else:
+                    stats["offices"]["skipped"] += 1
+            else:
+                if item.get("deleted_at"):
+                    stats["offices"]["skipped"] += 1
+                    continue
+                try:
+                    fav = 1 if int(item.get("favorite") or 0) else 0
+                except (TypeError, ValueError):
+                    fav = 0
+                cursor = conn.execute(
+                    'INSERT INTO "PostOfficeInformation" '
+                    '("Province","City","County","Sitename","ZipCode","Jinrong","Address","Phone","Time",'
+                    '"SiteSuffix","Update_time","UID","UpdatedAt","Latitude","Longitude","GeoPrecision","Favorite") '
+                    'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (item["province"], item["city"], item["county"], item["sitename"], item["zipcode"],
+                     item["jinrong"], item["address"], item["phone"], item["time"], item["site_suffix"],
+                     item["update_time"] or today, uid, incoming_ts, item["latitude"], item["longitude"],
+                     item["geo_precision"], fav),
+                )
+                office_by_uid[uid] = conn.execute(
+                    'SELECT * FROM "PostOfficeInformation" WHERE "ID" = ?', (cursor.lastrowid,)
+                ).fetchone()
+                stats["offices"]["added"] += 1
+
+        pm_by_uid = {}
+        pm_by_office = {}
+        for row in conn.execute('SELECT * FROM "Postmark"').fetchall():
+            if row["UID"]:
+                pm_by_uid[row["UID"]] = row
+            pm_by_office[row["PostOfficeID"]] = row
+
+        for raw in postmarks:
+            if not isinstance(raw, dict):
+                continue
+            office_uid = str(raw.get("office_uid") or "")
+            office = office_by_uid.get(office_uid)
+            if not office:
+                stats["postmarks"]["skipped"] += 1
+                continue
+            office_id = office["ID"]
+            uid = str(raw.get("uid") or "")
+            incoming_ts = str(raw.get("updated_at") or "0000-01-01T00:00:00.000Z")[:40]
+            local = pm_by_uid.get(uid) or pm_by_office.get(office_id)
+            try:
+                status_ri = 1 if int(raw.get("status_ri") or 0) == 1 else 0
+                status_jing = int(raw.get("status_jing") or 0)
+                if status_jing not in (0, 1, 2):
+                    status_jing = 0
+            except (TypeError, ValueError):
+                status_ri, status_jing = 0, 0
+            note = _sanitize_text(raw.get("note"), 5000)
+            jing_info = _sanitize_text(raw.get("jing_information"), 5000)
+            if local is not None:
+                local_ts = local["UpdatedAt"] or "0000-01-01T00:00:00.000Z"
+                wins = incoming_ts > local_ts
+                if incoming_ts == local_ts and remote_device > (server_device or ""):
+                    wins = True
+                if wins:
+                    conn.execute(
+                        'UPDATE "Postmark" SET "Status_ri"=?, "Note"=?, "Status_jing"=?, "JingInformation"=?, '
+                        '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "PostOfficeUID"=? WHERE "PostOfficeID"=?',
+                        (status_ri, note, status_jing, jing_info, raw.get("update_time") or today,
+                         incoming_ts, raw.get("deleted_at"), office_uid, office_id),
+                    )
+                    stats["postmarks"]["updated"] += 1
+                else:
+                    stats["postmarks"]["skipped"] += 1
+            else:
+                conn.execute(
+                    'INSERT OR REPLACE INTO "Postmark" '
+                    '("PostOfficeID","Status_ri","Note","Status_jing","JingInformation","Update_time",'
+                    '"UID","PostOfficeUID","UpdatedAt","DeletedAt") VALUES (?,?,?,?,?,?,?,?,?,?)',
+                    (office_id, status_ri, note, status_jing, jing_info, raw.get("update_time") or today,
+                     uid or uuid.uuid4().hex, office_uid, incoming_ts, raw.get("deleted_at")),
+                )
+                stats["postmarks"]["added"] += 1
+
+        image_by_uid = {r["UID"]: r for r in conn.execute('SELECT * FROM "Image"').fetchall() if r["UID"]}
+        for raw in images:
+            if not isinstance(raw, dict):
+                continue
+            uid = str(raw.get("uid") or "")
+            if not uid:
+                continue
+            incoming_ts = str(raw.get("updated_at") or "0000-01-01T00:00:00.000Z")[:40]
+            local = image_by_uid.get(uid)
+            if local is not None:
+                if incoming_ts > (local["UpdatedAt"] or "0000-01-01T00:00:00.000Z"):
+                    if raw.get("deleted_at"):
+                        conn.execute(
+                            'UPDATE "Image" SET "DeletedAt"=?, "UpdatedAt"=?, "img"=NULL WHERE "ID"=?',
+                            (raw.get("deleted_at"), incoming_ts, local["ID"]),
+                        )
+                        stats["images"]["updated"] += 1
+                    else:
+                        stats["images"]["skipped"] += 1
+                else:
+                    stats["images"]["skipped"] += 1
+            elif raw.get("deleted_at"):
+                stats["images"]["skipped"] += 1
+            else:
+                # 仅元数据，图片二进制由 /api/image 单独上传
+                stats["images"]["skipped"] += 1
+        conn.execute("COMMIT")
+        return stats
     except Exception:
-        pass
-    if not result:
         try:
-            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
-                if ip and not ip.startswith("127."):
-                    result.append((socket.gethostname(), ip))
+            conn.execute("ROLLBACK")
         except Exception:
             pass
-    def score(item):
-        name = item[0].lower()
-        return (0 if ("wi-fi" in name or "wifi" in name or "wlan" in name or "无线" in item[0]) else 1,
-                item[1])
-    return sorted(set(result), key=score)
+        raise
+    finally:
+        conn.close()
 
 
-def local_ip() -> str:
+def store_image(db_path, uid: str, office_uid: str, data: bytes, updated_at: str = "") -> str:
+    """保存客户端上传的图片，返回 added/updated/skipped。校验 SHA-256 由调用方先做。"""
+    digest = hashlib.sha256(data).hexdigest()
+    now = updated_at or utc_now()
+    conn = connect(db_path)
+    conn.isolation_level = None
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.connect(("8.8.8.8", 80))
-            return sock.getsockname()[0]
-        finally:
-            sock.close()
+        conn.execute("BEGIN IMMEDIATE")
+        office = conn.execute(
+            'SELECT "ID" FROM "PostOfficeInformation" WHERE "UID" = ? AND "DeletedAt" IS NULL', (office_uid,)
+        ).fetchone()
+        if not office:
+            conn.execute("ROLLBACK")
+            raise LookupError("网点不存在")
+        local = conn.execute('SELECT * FROM "Image" WHERE "UID" = ?', (uid,)).fetchone()
+        if local:
+            if now > (local["UpdatedAt"] or "") and local["SHA256"] != digest:
+                conn.execute(
+                    'UPDATE "Image" SET "img"=?, "SHA256"=?, "UpdatedAt"=?, "DeletedAt"=NULL, '
+                    '"PostOfficeID"=?, "PostOfficeUID"=? WHERE "ID"=?',
+                    (data, digest, now, office["ID"], office_uid, local["ID"]),
+                )
+                result = "updated"
+            else:
+                result = "skipped"
+        else:
+            conn.execute(
+                'INSERT INTO "Image" ("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt") '
+                'VALUES (?,?,?,?,?,?)',
+                (office["ID"], data, uid, office_uid, digest, now),
+            )
+            result = "added"
+        conn.execute("COMMIT")
+        return result
     except Exception:
         try:
-            return socket.gethostbyname(socket.gethostname())
+            conn.execute("ROLLBACK")
         except Exception:
-            return "127.0.0.1"
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def fetch_image(db_path, uid: str) -> Optional[dict]:
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            'SELECT i."img", i."SHA256", i."PostOfficeUID", i."UpdatedAt" FROM "Image" i '
+            'WHERE i."UID" = ? AND i."DeletedAt" IS NULL AND i."img" IS NOT NULL', (uid,)
+        ).fetchone()
+        if not row:
+            return None
+        return {"data": bytes(row["img"]), "sha256": row["SHA256"], "office_uid": row["PostOfficeUID"],
+                "updated_at": row["UpdatedAt"] or ""}
+    finally:
+        conn.close()
 
 
 class LanServer:
-    def __init__(self, db_path: str, port: int = LAN_PORT, bind_ip: str | None = None):
-        self.db_path = db_path
-        self.port = port
-        self.bind_ip = bind_ip or "0.0.0.0"
-        self.pin = self._new_pin()
-        self.token = secrets.token_hex(16)
-        self.httpd: Optional[ThreadingHTTPServer] = None
-        self.thread: Optional[threading.Thread] = None
-        self.discovery_socket: Optional[socket.socket] = None
-        self.discovery_thread: Optional[threading.Thread] = None
-        self._stop = threading.Event()
-        self._events: list[str] = []
+    """局域网直传 HTTP 服务。所有耗时/阻塞逻辑都在独立线程中运行。"""
+
+    def __init__(self, db_path: str, host: str = "0.0.0.0", port: int = DEFAULT_PORT,
+                 on_event: Optional[Callable[[str], None]] = None, discovery: bool = True):
+        self.db_path = str(db_path)
+        self.host = host
+        self.port = int(port)
+        self.on_event = on_event
+        self.pin = new_pin()
         self._lock = threading.Lock()
-        self.connections = 0
-        self.applied = 0
-        self.ip = self.bind_ip if self.bind_ip not in ("", "0.0.0.0") else local_ip()
+        self._tokens: dict[str, dict] = {}
+        self._failures: dict[str, list[float]] = {}
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._discovery_socket: Optional[socket.socket] = None
+        self._discovery_thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._discovery_enabled = discovery
+        self._active_port: Optional[int] = None
 
-    @staticmethod
-    def _new_pin() -> str:
-        return f"{secrets.randbelow(1_000_000):06d}"
-
-    @property
-    def running(self) -> bool:
-        return self.httpd is not None
-
-    def log(self, message: str) -> None:
-        line = f"{time.strftime('%H:%M:%S')} {message}"
-        with self._lock:
-            self._events.append(line)
-            self._events = self._events[-200:]
-
-    def pop_events(self) -> list[str]:
-        with self._lock:
-            events = self._events
-            self._events = []
-            return events
-
-    def start(self) -> None:
-        if self.httpd:
-            return
-        self._stop.clear()
-        server = self
-
-        class Handler(BaseHTTPRequestHandler):
-            server_version = "StampAlbumLAN/2.0"
-
-            def log_message(self, fmt, *args):
-                return
-
-            def _send(self, status: int, payload: dict):
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _body(self) -> dict:
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length <= 0 or length > 8 * 1024 * 1024:
-                        return {}
-                    return json.loads(self.rfile.read(length).decode("utf-8"))
-                except Exception:
-                    return {}
-
-            def _authed(self) -> bool:
-                return self.headers.get("X-Auth") == server.token
-
-            def do_GET(self):
-                path = self.path.split("?")[0]
-                if path == "/api/info":
-                    self._send(200, {
-                        "app": "StampAlbum", "version": APP_VERSION,
-                        "device": device_name(), "pin_required": True,
-                        "port": server.port,
-                    })
-                elif path == "/api/snapshot":
-                    if not self._authed():
-                        self._send(401, {"error": "认证失败，请重新输入电脑上的 6 位配对码"})
-                        return
-                    server.connections += 1
-                    server.log("手机已读取电脑数据")
-                    self._send(200, server.snapshot())
-                else:
-                    self._send(404, {"error": "not found"})
-
-            def do_POST(self):
-                path = self.path.split("?")[0]
-                if path == "/api/handshake":
-                    data = self._body()
-                    if str(data.get("pin", "")) != server.pin:
-                        server.log("配对码错误，已拒绝连接")
-                        self._send(403, {"error": "配对码错误"})
-                        return
-                    server.log(f"手机已连接（{self.client_address[0]}）")
-                    self._send(200, {
-                        "token": server.token, "device": device_name(),
-                        "app": "StampAlbum", "version": APP_VERSION,
-                    })
-                elif path == "/api/apply":
-                    if not self._authed():
-                        self._send(401, {"error": "认证失败，请重新连接"})
-                        return
-                    data = self._body()
-                    try:
-                        result = server.apply(data)
-                        server.applied += result.get("offices", 0) + result.get("postmarks", 0)
-                        server.log(
-                            f"手机提交覆盖：网点 {result.get('offices', 0)} 项，"
-                            f"跑戳 {result.get('postmarks', 0)} 项"
-                        )
-                        self._send(200, result)
-                    except Exception as exc:
-                        server.log(f"应用覆盖失败：{exc}")
-                        self._send(500, {"error": str(exc)})
-                else:
-                    self._send(404, {"error": "not found"})
-
-        try:
-            self.httpd = ThreadingHTTPServer((self.bind_ip, self.port), Handler)
-            self.httpd.daemon_threads = True
-        except OSError as exc:
-            raise RuntimeError(f"无法监听端口 {self.port}：{exc}") from exc
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
-        self._start_discovery()
-        self.log(f"服务已启动：{self.ip}:{self.port}")
+    # ------------------------------------------------------------ 生命周期
+    def start(self) -> int:
+        handler = _make_handler(self)
+        httpd = ThreadingHTTPServer((self.host, self.port), handler)
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        self._active_port = httpd.server_address[1]
+        self._thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.2},
+                                        daemon=True, name="lan-http")
+        self._thread.start()
+        if self._discovery_enabled:
+            self._start_discovery()
+        self._emit(f"局域网服务已启动：端口 {self._active_port}")
+        return self._active_port
 
     def stop(self) -> None:
         self._stop.set()
-        if self.discovery_socket:
+        if self._httpd:
             try:
-                self.discovery_socket.close()
+                self._httpd.shutdown()
+                self._httpd.server_close()
             except Exception:
                 pass
-            self.discovery_socket = None
-        if self.httpd:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-            self.httpd = None
-        if self.thread:
-            self.thread.join(timeout=2)
-            self.thread = None
-        self.log("服务已停止")
+            self._httpd = None
+        if self._discovery_socket:
+            try:
+                self._discovery_socket.close()
+            except Exception:
+                pass
+            self._discovery_socket = None
+        self._emit("局域网服务已停止")
 
+    @property
+    def running(self) -> bool:
+        return self._httpd is not None
+
+    @property
+    def active_port(self) -> int:
+        return self._active_port or self.port
+
+    def _emit(self, message: str) -> None:
+        if self.on_event:
+            try:
+                self.on_event(message)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ 配对与令牌
     def rotate_pin(self) -> str:
-        self.pin = self._new_pin()
-        self.token = secrets.token_hex(16)
-        self.log("配对码已重置，旧连接失效")
+        with self._lock:
+            self.pin = new_pin()
+            self._tokens.clear()
+            self._failures.clear()
+        self._emit("已轮换配对码，旧令牌全部失效")
         return self.pin
 
+    def _locked(self, ip: str) -> int:
+        now = time.time()
+        with self._lock:
+            recent = [t for t in self._failures.get(ip, []) if now - t < PIN_LOCK_SECONDS]
+            self._failures[ip] = recent
+            if len(recent) >= PIN_MAX_FAILURES:
+                return int(PIN_LOCK_SECONDS - (now - recent[0])) + 1
+        return 0
+
+    def handshake(self, pin: str, device: str, name: str, ip: str) -> tuple[int, dict]:
+        retry = self._locked(ip)
+        if retry > 0:
+            return 429, {"ok": False, "error": "尝试次数过多，请稍后再试", "retry_after": retry}
+        ok = hmac.compare_digest(str(pin or ""), self.pin)
+        if not ok:
+            with self._lock:
+                self._failures.setdefault(ip, []).append(time.time())
+            self._emit(f"配对失败：{ip} ({name or device or '未知设备'})")
+            return 401, {"ok": False, "error": "配对码错误"}
+        token = secrets.token_urlsafe(24)
+        expires = time.time() + TOKEN_TTL_SECONDS
+        with self._lock:
+            self._failures.pop(ip, None)
+            now = time.time()
+            self._tokens = {t: v for t, v in self._tokens.items() if v["expires"] > now}
+            if len(self._tokens) >= 32:
+                oldest = min(self._tokens, key=lambda t: self._tokens[t]["issued"])
+                self._tokens.pop(oldest, None)
+            self._tokens[token] = {"issued": now, "expires": expires, "device": device[:80],
+                                   "name": name[:80], "ip": ip}
+        self._emit(f"新设备配对成功：{name or device or ip}")
+        return 200, {
+            "ok": True, "token": token, "expires_in": TOKEN_TTL_SECONDS,
+            "protocol": PROTOCOL_VERSION, "features": FEATURES,
+            "server": self.info(),
+        }
+
+    def check_token(self, token: str) -> bool:
+        if not token:
+            return False
+        now = time.time()
+        with self._lock:
+            entry = self._tokens.get(token)
+            if not entry:
+                return False
+            if entry["expires"] <= now:
+                self._tokens.pop(token, None)
+                return False
+            return True
+
+    def verify_signature(self, token: str, body: bytes, signature: str) -> bool:
+        if not signature:
+            return False
+        return hmac.compare_digest(sign_body(token, body), signature.lower())
+
+    def paired_devices(self) -> list[dict]:
+        now = time.time()
+        with self._lock:
+            return [
+                {"name": v.get("name") or v.get("device") or "设备", "ip": v.get("ip", ""),
+                 "expires_in": int(max(0, v["expires"] - now))}
+                for v in self._tokens.values() if v["expires"] > now
+            ]
+
+    # ------------------------------------------------------------ 数据
+    def info(self) -> dict:
+        conn = connect(self.db_path)
+        try:
+            return {
+                "app": "StampAlbum", "app_version": APP_VERSION, "protocol": PROTOCOL_VERSION,
+                "device_id": get_meta(conn, "device_id") or device_id(conn),
+                "device_name": get_meta(conn, "device_name") or device_name(),
+                "port": self.active_port, "features": FEATURES,
+                "counts": repo.database_counts(conn),
+            }
+        finally:
+            conn.close()
+
+    def addresses(self) -> list[str]:
+        return local_ipv4_addresses()
+
+    def snapshot(self, include_images: bool = True):
+        conn = connect(self.db_path)
+        try:
+            version = data_version(conn)
+            payload = build_snapshot(conn, include_images=include_images)
+            return payload, version
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------ 发现
     def _start_discovery(self) -> None:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.bind_ip if self.bind_ip not in ("", "0.0.0.0") else "", DISCOVERY_PORT))
-            sock.settimeout(1.0)
-            self.discovery_socket = sock
-        except OSError as exc:
-            self.log(f"自动发现不可用（{exc}），请在手机端手动输入 IP")
-            return
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            except OSError:
+                pass
+            sock.bind(("0.0.0.0", DISCOVERY_PORT))
+            sock.settimeout(0.5)
+            self._discovery_socket = sock
 
-        def loop():
-            while not self._stop.is_set():
-                try:
-                    data, addr = sock.recvfrom(512)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                if data.strip() == DISCOVERY_MAGIC:
+            def loop() -> None:
+                while not self._stop.is_set() and self._discovery_socket is sock:
+                    try:
+                        data, addr = sock.recvfrom(1024)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not data.startswith(DISCOVERY_MAGIC):
+                        continue
+                    info = self.info()
                     reply = json.dumps({
-                        "app": "StampAlbum", "device": device_name(),
-                        "ip": self.ip, "port": self.port,
+                        "app": "StampAlbum", "port": self.active_port,
+                        "device_id": info["device_id"], "name": info["device_name"],
+                        "protocol": PROTOCOL_VERSION,
                     }, ensure_ascii=False).encode("utf-8")
                     try:
                         sock.sendto(reply, addr)
                     except OSError:
                         pass
 
-        self.discovery_thread = threading.Thread(target=loop, daemon=True)
-        self.discovery_thread.start()
+            self._discovery_thread = threading.Thread(target=loop, daemon=True, name="lan-discovery")
+            self._discovery_thread.start()
+        except OSError:
+            self._discovery_socket = None
 
-    def snapshot(self) -> dict:
-        conn = connect(self.db_path)
-        try:
-            offices = []
-            for row in conn.execute(
-                'SELECT * FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND "UID" IS NOT NULL ORDER BY "ID"'
-            ):
-                offices.append({
-                    "uid": row["UID"], "province": row["Province"], "city": row["City"],
-                    "county": row["County"], "sitename": row["Sitename"], "zipcode": row["ZipCode"],
-                    "jinrong": row["Jinrong"], "address": row["Address"], "phone": row["Phone"],
-                    "time": row["Time"], "site_suffix": row["SiteSuffix"],
-                    "updated_at": row["UpdatedAt"],
-                })
-            postmarks = []
-            for row in conn.execute(
-                '''SELECT pm.*, p."UID" AS office_uid FROM "Postmark" pm
-                   JOIN "PostOfficeInformation" p ON p."ID" = pm."PostOfficeID"
-                   WHERE p."DeletedAt" IS NULL AND pm."DeletedAt" IS NULL'''
-            ):
-                postmarks.append({
-                    "uid": row["UID"], "office_uid": row["office_uid"],
-                    "status_ri": row["Status_ri"], "status_jing": row["Status_jing"],
-                    "note": row["Note"], "jing_information": row["JingInformation"],
-                    "updated_at": row["UpdatedAt"],
-                })
-            return {
-                "app": "StampAlbum", "device": device_name(), "server_time": utc_now(),
-                "offices": offices, "postmarks": postmarks,
-                "counts": {"offices": len(offices), "postmarks": len(postmarks)},
-            }
-        finally:
-            conn.close()
 
-    def apply(self, data: dict) -> dict:
-        now = utc_now()
-        today = date.today().isoformat()
-        office_count = postmark_count = 0
-        conn = connect(self.db_path)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            for item in data.get("offices", []):
-                uid = str(item.get("uid") or "")
-                if not uid:
-                    continue
-                mode = item.get("mode", "patch")
-                fields = item.get("fields") or {}
-                row = conn.execute(
-                    'SELECT "ID" FROM "PostOfficeInformation" WHERE "UID" = ?', (uid,)
-                ).fetchone()
-                if row:
-                    assignments = []
-                    params = []
-                    for key, column in OFFICE_KEYS.items():
-                        if key in fields:
-                            assignments.append(f'"{column}" = ?')
-                            params.append(fields[key])
-                    if assignments:
-                        assignments.extend(['"Update_time" = ?', '"UpdatedAt" = ?'])
-                        params.extend([today, now, row["ID"]])
-                        conn.execute(
-                            f'UPDATE "PostOfficeInformation" SET {", ".join(assignments)} WHERE "ID" = ?', params
-                        )
-                        office_count += 1
-                elif mode == "full":
-                    values = {column: fields.get(key) for key, column in OFFICE_KEYS.items()}
-                    values["Update_time"] = today
-                    values["UID"] = uid
-                    values["UpdatedAt"] = now
-                    columns = ", ".join(f'"{key}"' for key in values)
-                    marks = ", ".join("?" for _ in values)
-                    conn.execute(
-                        f'INSERT INTO "PostOfficeInformation" ({columns}) VALUES ({marks})',
-                        list(values.values()),
-                    )
-                    office_count += 1
+def _make_handler(server_obj: LanServer):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "StampAlbumLAN/2"
+        sys_version = ""
 
-            for item in data.get("postmarks", []):
-                office_uid = str(item.get("office_uid") or "")
-                office = conn.execute(
-                    'SELECT "ID" FROM "PostOfficeInformation" WHERE "UID" = ?', (office_uid,)
-                ).fetchone()
-                if not office:
-                    continue
-                mode = item.get("mode", "patch")
-                fields = item.get("fields") or {}
-                existing = None
-                if item.get("uid"):
-                    existing = conn.execute(
-                        'SELECT "PostOfficeID" FROM "Postmark" WHERE "UID" = ?', (item["uid"],)
-                    ).fetchone()
-                if not existing:
-                    existing = conn.execute(
-                        'SELECT "PostOfficeID" FROM "Postmark" WHERE "PostOfficeID" = ?', (office["ID"],)
-                    ).fetchone()
-                if existing:
-                    assignments = []
-                    params = []
-                    for key, column in POSTMARK_KEYS.items():
-                        if key in fields:
-                            assignments.append(f'"{column}" = ?')
-                            params.append(fields[key])
-                    if assignments:
-                        assignments.extend(['"Update_time" = ?', '"UpdatedAt" = ?'])
-                        params.extend([today, now, existing["PostOfficeID"]])
-                        conn.execute(
-                            f'UPDATE "Postmark" SET {", ".join(assignments)} WHERE "PostOfficeID" = ?', params
-                        )
-                        postmark_count += 1
-                elif mode == "full":
-                    values = {column: fields.get(key) for key, column in POSTMARK_KEYS.items()}
-                    values.update({
-                        "PostOfficeID": office["ID"], "Update_time": today,
-                        "UID": item.get("uid"), "PostOfficeUID": office_uid, "UpdatedAt": now,
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        # ---------------------------------------------------- 工具
+        def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8",
+                  extra: Optional[dict] = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if body and self.command != "HEAD":
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def _json(self, status: int, payload: dict, gzip_ok: bool = False, extra: Optional[dict] = None) -> None:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            headers = dict(extra or {})
+            if gzip_ok and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+                raw = gzip.compress(raw, compresslevel=5)
+                headers["Content-Encoding"] = "gzip"
+                headers["Vary"] = "Accept-Encoding"
+            self._send(status, raw, extra=headers)
+
+        def _error(self, status: int, message: str, extra: Optional[dict] = None) -> None:
+            self._json(status, {"ok": False, "error": message}, extra=extra)
+
+        def _read_body(self, limit: int) -> Optional[bytes]:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > limit:
+                self._error(413 if length > limit else 400, "请求体过大或长度无效")
+                return None
+            data = self.rfile.read(length) if length else b""
+            return data
+
+        def _token(self) -> str:
+            token = self.headers.get("X-Auth") or ""
+            if not token:
+                parsed = urlparse(self.path)
+                if "token=" in parsed.query:
+                    token = parsed.query.split("token=", 1)[1].split("&", 1)[0]
+            return token
+
+        def _require_auth(self) -> Optional[str]:
+            token = self._token()
+            if not server_obj.check_token(token):
+                self._error(401, "未配对或令牌已过期，请重新输入配对码")
+                return None
+            return token
+
+        def _client_ip(self) -> str:
+            return self.client_address[0] if self.client_address else ""
+
+        # ---------------------------------------------------- GET
+        def do_GET(self):  # noqa: N802
+            try:
+                path = urlparse(self.path).path
+                if path == "/api/ping":
+                    self._json(200, {"ok": True, "app": "StampAlbum", "protocol": PROTOCOL_VERSION,
+                                     "version": APP_VERSION})
+                    return
+                if path == "/api/info":
+                    self._json(200, server_obj.info())
+                    return
+                if path == "/api/snapshot":
+                    if not self._require_auth():
+                        return
+                    conn = connect(server_obj.db_path)
+                    try:
+                        version = data_version(conn)
+                        etag = f'"{version}"'
+                        if (self.headers.get("If-None-Match") or "").strip() == etag:
+                            self.send_response(304)
+                            self.send_header("ETag", etag)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        payload = build_snapshot(conn, include_images=True)
+                    finally:
+                        conn.close()
+                    self._json(200, payload, gzip_ok=True, extra={"ETag": etag})
+                    return
+                if path.startswith("/api/image/"):
+                    if not self._require_auth():
+                        return
+                    uid = path[len("/api/image/"):]
+                    if not uid or len(uid) > 80 or not all(c.isalnum() or c in "-_" for c in uid):
+                        self._error(400, "图片 ID 无效")
+                        return
+                    image = fetch_image(server_obj.db_path, uid)
+                    if not image:
+                        self._error(404, "图片不存在")
+                        return
+                    self._send(200, image["data"], content_type="application/octet-stream", extra={
+                        "X-Sha256": image["sha256"] or "",
+                        "X-Office-Uid": image["office_uid"] or "",
+                        "X-Updated-At": image["updated_at"] or "",
                     })
-                    columns = ", ".join(f'"{key}"' for key in values)
-                    marks = ", ".join("?" for _ in values)
-                    conn.execute(f'INSERT INTO "Postmark" ({columns}) VALUES ({marks})', list(values.values()))
-                    postmark_count += 1
-            conn.execute("COMMIT")
-            return {"offices": office_count, "postmarks": postmark_count, "server_time": now}
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+                    return
+                self._error(404, "未知接口")
+            except Exception as exc:  # noqa: BLE001
+                self._error(500, f"服务器错误：{exc}")
+
+        # ---------------------------------------------------- POST
+        def do_POST(self):  # noqa: N802
+            try:
+                path = urlparse(self.path).path
+                if path == "/api/handshake":
+                    raw = self._read_body(MAX_HANDSHAKE_BODY)
+                    if raw is None:
+                        return
+                    try:
+                        payload = json.loads(raw.decode("utf-8") or "{}")
+                    except Exception:
+                        self._error(400, "JSON 格式错误")
+                        return
+                    status, reply = server_obj.handshake(
+                        str(payload.get("pin") or ""), str(payload.get("device_id") or ""),
+                        str(payload.get("device_name") or ""), self._client_ip(),
+                    )
+                    extra = {}
+                    if status == 429:
+                        extra["Retry-After"] = str(reply.get("retry_after", 60))
+                    self._json(status, reply, extra=extra)
+                    return
+                if path == "/api/apply":
+                    token = self._require_auth()
+                    if not token:
+                        return
+                    raw = self._read_body(MAX_APPLY_BODY)
+                    if raw is None:
+                        return
+                    if not server_obj.verify_signature(token, raw, self.headers.get("X-Sign") or ""):
+                        self._error(401, "请求签名校验失败")
+                        return
+                    try:
+                        payload = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        self._error(400, "JSON 格式错误")
+                        return
+                    try:
+                        stats = apply_payload(server_obj.db_path, payload)
+                    except ValueError as exc:
+                        self._error(400, str(exc))
+                        return
+                    server_obj._emit(f"收到 {self._client_ip()} 的同步数据："
+                                     f"网点 +{stats['offices']['added']}/~{stats['offices']['updated']}，"
+                                     f"跑戳 +{stats['postmarks']['added']}/~{stats['postmarks']['updated']}")
+                    self._json(200, {"ok": True, "stats": stats})
+                    return
+                if path == "/api/image":
+                    token = self._require_auth()
+                    if not token:
+                        return
+                    raw = self._read_body(MAX_IMAGE_BODY)
+                    if raw is None:
+                        return
+                    if not server_obj.verify_signature(token, raw, self.headers.get("X-Sign") or ""):
+                        self._error(401, "请求签名校验失败")
+                        return
+                    uid = self.headers.get("X-Image-Uid") or ""
+                    office_uid = self.headers.get("X-Office-Uid") or ""
+                    expected = (self.headers.get("X-Sha256") or "").lower()
+                    if not uid or len(uid) > 80 or not all(c.isalnum() or c in "-_" for c in uid):
+                        self._error(400, "图片 ID 无效")
+                        return
+                    actual = hashlib.sha256(raw).hexdigest()
+                    if expected and not hmac.compare_digest(expected, actual):
+                        self._error(400, "图片校验失败")
+                        return
+                    try:
+                        result = store_image(server_obj.db_path, uid, office_uid, raw,
+                                             self.headers.get("X-Updated-At") or "")
+                    except LookupError:
+                        self._error(404, "关联网点不存在")
+                        return
+                    server_obj._emit(f"收到图片 {uid[:8]}…（{result}）")
+                    self._json(200, {"ok": True, "result": result})
+                    return
+                self._error(404, "未知接口")
+            except Exception as exc:  # noqa: BLE001
+                self._error(500, f"服务器错误：{exc}")
+
+        def do_HEAD(self):  # noqa: N802
+            self.do_GET()
+
+    return Handler
+
+
+def local_ipv4_addresses() -> list[str]:
+    addresses: list[str] = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in addresses:
+                addresses.append(ip)
+    except Exception:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("223.5.5.5", 80))
+            ip = probe.getsockname()[0]
+            if ip not in addresses:
+                addresses.insert(0, ip)
         finally:
-            conn.close()
+            probe.close()
+    except Exception:
+        pass
+    result = []
+    for ip in addresses:
+        try:
+            addr = ipaddress.ip_address(ip)
+            if addr.is_loopback or addr.is_link_local:
+                continue
+            result.append(ip)
+        except ValueError:
+            continue
+    return result or ["127.0.0.1"]
+
+
+def discover(timeout: float = 1.5, port: int = DISCOVERY_PORT) -> list[dict]:
+    """UDP 广播发现局域网内的集邮册服务（给客户端/测试用）。"""
+    found: dict[str, dict] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.3)
+        targets = ["255.255.255.255"]
+        try:
+            ip = socket.gethostbyname(socket.gethostname())
+            parts = ip.split(".")
+            if len(parts) == 4:
+                targets.append(".".join(parts[:3] + ["255"]))
+        except Exception:
+            pass
+        for target in targets:
+            try:
+                sock.sendto(DISCOVERY_MAGIC, (target, port))
+            except OSError:
+                pass
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            try:
+                info = json.loads(data.decode("utf-8"))
+            except Exception:
+                continue
+            if info.get("app") != "StampAlbum":
+                continue
+            info["host"] = addr[0]
+            found[f"{addr[0]}:{info.get('port')}"] = info
+    finally:
+        sock.close()
+    return list(found.values())

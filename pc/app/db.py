@@ -5,6 +5,8 @@
 - UpdatedAt：UTC ISO 时间，最后修改优先
 - DeletedAt：软删除标记，保证删除操作可以同步
 - 图片 SHA256：用于同步去重
+- v3：网点坐标（Latitude/Longitude/GeoPrecision/GeocodedAt）、收藏标记 Favorite、
+      本地同步/更新日志表 SyncLog
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS "PostOfficeInformation" (
@@ -53,6 +55,41 @@ CREATE TABLE IF NOT EXISTS "AppMeta" (
     "Key" TEXT NOT NULL PRIMARY KEY,
     "Value" TEXT
 );
+CREATE TABLE IF NOT EXISTS "SyncLog" (
+    "ID" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "Ts" TEXT NOT NULL,
+    "Kind" TEXT NOT NULL,
+    "Summary" TEXT,
+    "Device" TEXT
+);
+CREATE TABLE IF NOT EXISTS "ImageMeta" (
+    "UID" TEXT NOT NULL PRIMARY KEY,
+    "PostOfficeUID" TEXT,
+    "SHA256" TEXT,
+    "Size" INTEGER NOT NULL DEFAULT 0,
+    "UpdatedAt" TEXT,
+    "DeletedAt" TEXT,
+    "HasBlob" INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS "trg_img_meta_ai" AFTER INSERT ON "Image" BEGIN
+    INSERT OR REPLACE INTO "ImageMeta" ("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob")
+    SELECT NEW."UID", NEW."PostOfficeUID", NEW."SHA256", COALESCE(LENGTH(NEW."img"), 0), NEW."UpdatedAt",
+           NEW."DeletedAt", CASE WHEN NEW."img" IS NOT NULL THEN 1 ELSE 0 END
+    WHERE NEW."UID" IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS "trg_img_meta_au" AFTER UPDATE ON "Image" BEGIN
+    DELETE FROM "ImageMeta" WHERE "UID" = OLD."UID";
+    INSERT OR REPLACE INTO "ImageMeta" ("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob")
+    SELECT NEW."UID", NEW."PostOfficeUID", NEW."SHA256", COALESCE(LENGTH(NEW."img"), 0), NEW."UpdatedAt",
+           NEW."DeletedAt", CASE WHEN NEW."img" IS NOT NULL THEN 1 ELSE 0 END
+    WHERE NEW."UID" IS NOT NULL;
+END;
+CREATE TRIGGER IF NOT EXISTS "trg_img_meta_ad" AFTER DELETE ON "Image" BEGIN
+    DELETE FROM "ImageMeta" WHERE "UID" = OLD."UID";
+END;
 """
 
 INDEX_SQL = [
@@ -60,12 +97,24 @@ INDEX_SQL = [
     'CREATE INDEX IF NOT EXISTS "idx_poi_city" ON "PostOfficeInformation" ("City")',
     'CREATE INDEX IF NOT EXISTS "idx_poi_county" ON "PostOfficeInformation" ("County")',
     'CREATE INDEX IF NOT EXISTS "idx_poi_sitename" ON "PostOfficeInformation" ("Sitename")',
+    'CREATE INDEX IF NOT EXISTS "idx_poi_geo" ON "PostOfficeInformation" ("Latitude", "Longitude")',
     'CREATE INDEX IF NOT EXISTS "idx_pm_office" ON "Postmark" ("PostOfficeID")',
     'CREATE INDEX IF NOT EXISTS "idx_img_office" ON "Image" ("PostOfficeID")',
     'CREATE INDEX IF NOT EXISTS "idx_img_office_sha" ON "Image" ("PostOfficeUID", "SHA256")',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "idx_poi_uid" ON "PostOfficeInformation" ("UID")',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "idx_pm_uid" ON "Postmark" ("UID")',
-    'CREATE UNIQUE INDEX IF NOT EXISTS "idx_img_uid" ON "Image" ("UID")',
+    'CREATE INDEX IF NOT EXISTS "idx_synclog_ts" ON "SyncLog" ("Ts")',
+    'CREATE INDEX IF NOT EXISTS "idx_imgmeta_updated" ON "ImageMeta" ("UpdatedAt")',
+    'CREATE INDEX IF NOT EXISTS "idx_poi_uid" ON "PostOfficeInformation" ("UID")',
+    'CREATE INDEX IF NOT EXISTS "idx_pm_uid" ON "Postmark" ("UID")',
+    'CREATE INDEX IF NOT EXISTS "idx_img_uid" ON "Image" ("UID")',
+    'CREATE INDEX IF NOT EXISTS "idx_poi_favorite" ON "PostOfficeInformation" ("Favorite")',
+]
+
+OFFICE_EXTRA_COLUMNS = [
+    ("Latitude", "REAL"),
+    ("Longitude", "REAL"),
+    ("GeoPrecision", "TEXT"),
+    ("GeocodedAt", "TEXT"),
+    ("Favorite", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -90,6 +139,10 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 15000")
+    try:
+        conn.execute("PRAGMA synchronous = NORMAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 
@@ -97,13 +150,18 @@ def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> bool:
     if column not in table_columns(conn, table):
         conn.execute(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {ddl}')
+        return True
+    return False
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
-    row = conn.execute('SELECT "Value" FROM "AppMeta" WHERE "Key" = ?', (key,)).fetchone()
+    try:
+        row = conn.execute('SELECT "Value" FROM "AppMeta" WHERE "Key" = ?', (key,)).fetchone()
+    except sqlite3.Error:
+        return default
     return row[0] if row and row[0] is not None else default
 
 
@@ -135,18 +193,35 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def quick_check(conn: sqlite3.Connection) -> tuple[bool, str]:
+    try:
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        message = row[0] if row else "unknown"
+        return message == "ok", str(message)
+    except sqlite3.Error as exc:
+        return False, str(exc)
+
+
 def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], None]] = None) -> dict:
     """执行幂等迁移，返回统计信息。旧数据库会原地升级，不删除任何原有记录。"""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
-    report = {"offices": 0, "postmarks": 0, "images": 0, "hashed": 0, "orphan_postmarks": 0, "orphan_images": 0}
+    report = {"offices": 0, "postmarks": 0, "images": 0, "hashed": 0,
+              "orphan_postmarks": 0, "orphan_images": 0, "wal": False}
     try:
+        try:
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            report["wal"] = bool(mode and str(mode[0]).lower() == "wal")
+        except sqlite3.Error:
+            pass
         conn.executescript(SCHEMA_SQL)
 
         _ensure_column(conn, "PostOfficeInformation", "UID", "TEXT")
         _ensure_column(conn, "PostOfficeInformation", "UpdatedAt", "TEXT")
         _ensure_column(conn, "PostOfficeInformation", "DeletedAt", "TEXT")
+        for column, ddl in OFFICE_EXTRA_COLUMNS:
+            _ensure_column(conn, "PostOfficeInformation", column, ddl)
         _ensure_column(conn, "Postmark", "UID", "TEXT")
         _ensure_column(conn, "Postmark", "PostOfficeUID", "TEXT")
         _ensure_column(conn, "Postmark", "UpdatedAt", "TEXT")
@@ -156,20 +231,22 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
         _ensure_column(conn, "Image", "SHA256", "TEXT")
         _ensure_column(conn, "Image", "UpdatedAt", "TEXT")
         _ensure_column(conn, "Image", "DeletedAt", "TEXT")
+        conn.executescript(TRIGGER_SQL)
 
         now = utc_now()
 
-        # 1) 网点：补齐 UID / UpdatedAt
+        # 1) 网点：补齐 UID / UpdatedAt / Favorite
         rows = conn.execute(
-            'SELECT "ID", "Update_time", "UID", "UpdatedAt" FROM "PostOfficeInformation"'
+            'SELECT "ID", "Update_time", "UID", "UpdatedAt", "Favorite" FROM "PostOfficeInformation"'
         ).fetchall()
         for row in rows:
             uid = row["UID"] or uuid.uuid4().hex
             updated = row["UpdatedAt"] or date_to_timestamp(row["Update_time"], now)
-            if uid != row["UID"] or updated != row["UpdatedAt"]:
+            favorite = row["Favorite"]
+            if uid != row["UID"] or updated != row["UpdatedAt"] or favorite is None:
                 conn.execute(
-                    'UPDATE "PostOfficeInformation" SET "UID" = ?, "UpdatedAt" = ? WHERE "ID" = ?',
-                    (uid, updated, row["ID"]),
+                    'UPDATE "PostOfficeInformation" SET "UID" = ?, "UpdatedAt" = ?, "Favorite" = ? WHERE "ID" = ?',
+                    (uid, updated, int(favorite or 0), row["ID"]),
                 )
                 report["offices"] += 1
         conn.commit()
@@ -193,8 +270,9 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
         conn.commit()
 
         # 3) 图片：补齐 UID / PostOfficeUID / SHA256 / UpdatedAt
+        # 注意：不在这里读取 img 大字段；仅当缺少 SHA256 时才按 ID 单独读取并计算哈希
         rows = conn.execute(
-            'SELECT i."ID", i."img", i."UID", i."PostOfficeUID", i."SHA256", i."UpdatedAt", '
+            'SELECT i."ID", i."UID", i."PostOfficeUID", i."SHA256", i."UpdatedAt", '
             'p."UID" AS office_uid, p."UpdatedAt" AS office_updated '
             'FROM "Image" i LEFT JOIN "PostOfficeInformation" p ON p."ID" = i."PostOfficeID"'
         ).fetchall()
@@ -203,10 +281,11 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
             uid = row["UID"] or uuid.uuid4().hex
             office_uid = row["office_uid"] or row["PostOfficeUID"]
             digest = row["SHA256"]
-            blob = row["img"]
-            if blob is not None and not digest:
-                digest = sha256_bytes(blob)
-                report["hashed"] += 1
+            if not digest:
+                blob_row = conn.execute('SELECT "img" FROM "Image" WHERE "ID" = ?', (row["ID"],)).fetchone()
+                if blob_row is not None and blob_row["img"] is not None:
+                    digest = sha256_bytes(blob_row["img"])
+                    report["hashed"] += 1
             updated = row["UpdatedAt"] or row["office_updated"] or now
             if (uid != row["UID"] or office_uid != row["PostOfficeUID"] or
                     digest != row["SHA256"] or updated != row["UpdatedAt"]):
@@ -218,6 +297,23 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
             if progress and (index % 10 == 0 or index == total):
                 progress("正在为戳图建立校验值", index, total)
         conn.commit()
+
+        # 3.5) 图片元数据索引表：快照/版本号查询只读轻量索引，不触碰大字段 img
+        try:
+            img_count = conn.execute('SELECT COUNT(*) FROM "Image" WHERE "UID" IS NOT NULL').fetchone()[0]
+            meta_count = conn.execute('SELECT COUNT(*) FROM "ImageMeta"').fetchone()[0]
+            if img_count != meta_count:
+                conn.execute('DELETE FROM "ImageMeta"')
+                conn.execute(
+                    'INSERT OR REPLACE INTO "ImageMeta" '
+                    '("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob") '
+                    'SELECT "UID", "PostOfficeUID", "SHA256", COALESCE(LENGTH("img"), 0), "UpdatedAt", '
+                    '"DeletedAt", CASE WHEN "img" IS NOT NULL THEN 1 ELSE 0 END '
+                    'FROM "Image" WHERE "UID" IS NOT NULL'
+                )
+                conn.commit()
+        except sqlite3.Error:
+            pass
 
         # 4) 索引（唯一索引若因历史重复失败，则保留普通索引，避免阻断启动）
         for statement in INDEX_SQL:

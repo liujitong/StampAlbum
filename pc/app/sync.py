@@ -1,4 +1,4 @@
-"""跨设备数据同步：导出/导入 zip 快照，按 UID + 更新时间合并。
+"""跨设备数据同步 v2：导出/导入 zip 快照，按 UID + 更新时间合并。
 
 包结构：
   manifest.json
@@ -6,25 +6,37 @@
   data/postmarks.jsonl
   data/images.jsonl
   images/<uid>.<ext>
+
+v2 改进：
+- 图片条目使用 ZIP_STORED（图片本身已压缩），省 CPU、导出更快
+- manifest 记录数据文件 SHA-256 与大小，导入时校验
+- 同毫秒冲突按 device_id 字典序确定性裁决，两端最终一致
+- 新增坐标/精度/收藏字段；支持“仅导出某时间之后变更”的增量包
+- 严格校验 zip 成员名与解压体积，防路径穿越与 zip 炸弹
 """
 from __future__ import annotations
 
 import hashlib
 import io
 import json
-import shutil
+import re
 import sqlite3
-import tempfile
+import time
+import uuid
 import zipfile
-from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+from . import backup as backup_mod
 from .config import APP_VERSION, SYNC_FORMAT_VERSION
-from .db import connect, device_id, device_name, sha256_bytes, utc_now
+from .db import connect, device_id, device_name, get_meta, utc_now
 
 FORMAT = "stamp-album-sync"
 MAX_TS = "9999-12-31T23:59:59.999Z"
+IMAGE_NAME_RE = re.compile(r"^images/[A-Za-z0-9_-]{8,80}\.(png|jpg|jpeg|webp|gif)$")
+MAX_MEMBERS = 60_000
+MAX_IMAGE_BYTES = 120 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED = 4 * 1024 * 1024 * 1024
 
 
 class SyncError(Exception):
@@ -70,32 +82,93 @@ def _compress_image(data: bytes) -> tuple[bytes, str]:
     return data, _ext(data)
 
 
-def _backup(db_path: Path, backup_dir: Optional[Path]) -> Optional[Path]:
-    if not backup_dir:
-        return None
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    target = backup_dir / f"Post_导入前_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-    src = sqlite3.connect(str(db_path))
-    dst = sqlite3.connect(str(target))
-    try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
-    return target
+def office_row_to_dict(row) -> dict:
+    return {
+        "uid": row["UID"], "province": row["Province"], "city": row["City"],
+        "county": row["County"], "sitename": row["Sitename"],
+        "zipcode": row["ZipCode"], "jinrong": row["Jinrong"],
+        "address": row["Address"], "phone": row["Phone"], "time": row["Time"],
+        "site_suffix": row["SiteSuffix"], "update_time": row["Update_time"],
+        "updated_at": row["UpdatedAt"] or _ts(row["Update_time"]),
+        "deleted_at": row["DeletedAt"],
+        "latitude": row["Latitude"], "longitude": row["Longitude"],
+        "geo_precision": row["GeoPrecision"], "favorite": int(row["Favorite"] or 0),
+    }
 
 
 def export_zip(db_path: str | Path, zip_path: str | Path, compress_images: bool = False,
-               progress: Optional[Callable[[str, int, int], None]] = None) -> dict:
+               progress: Optional[Callable[[str, int, int], None]] = None,
+               incremental_since: str = "") -> dict:
     db_path = Path(db_path)
     zip_path = Path(zip_path)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.time()
     conn = connect(db_path)
     try:
-        offices = conn.execute('SELECT * FROM "PostOfficeInformation" ORDER BY "ID"').fetchall()
-        postmarks = conn.execute('SELECT * FROM "Postmark" ORDER BY "PostOfficeID"').fetchall()
-        images = conn.execute('SELECT * FROM "Image" ORDER BY "ID"').fetchall()
+        since = (incremental_since or "").strip()
+        if since:
+            offices = conn.execute(
+                'SELECT * FROM "PostOfficeInformation" WHERE COALESCE("UpdatedAt", "Update_time") > ? ORDER BY "ID"',
+                (since,),
+            ).fetchall()
+            postmarks = conn.execute(
+                'SELECT * FROM "Postmark" WHERE COALESCE("UpdatedAt", "Update_time") > ? ORDER BY "PostOfficeID"',
+                (since,),
+            ).fetchall()
+            images = conn.execute(
+                'SELECT * FROM "Image" WHERE COALESCE("UpdatedAt", "") > ? ORDER BY "ID"', (since,)
+            ).fetchall()
+        else:
+            offices = conn.execute('SELECT * FROM "PostOfficeInformation" ORDER BY "ID"').fetchall()
+            postmarks = conn.execute('SELECT * FROM "Postmark" ORDER BY "PostOfficeID"').fetchall()
+            images = conn.execute('SELECT * FROM "Image" ORDER BY "ID"').fetchall()
+
         live_images = [r for r in images if r["img"] is not None and not r["DeletedAt"]]
+        offices_blob = "".join(
+            json.dumps(office_row_to_dict(row), ensure_ascii=False) + "\n" for row in offices
+        ).encode("utf-8")
+        postmarks_blob = "".join(
+            json.dumps({
+                "uid": row["UID"], "office_uid": row["PostOfficeUID"],
+                "status_ri": row["Status_ri"], "note": row["Note"],
+                "status_jing": row["Status_jing"], "jing_information": row["JingInformation"],
+                "update_time": row["Update_time"],
+                "updated_at": row["UpdatedAt"] or _ts(row["Update_time"]),
+                "deleted_at": row["DeletedAt"],
+            }, ensure_ascii=False) + "\n"
+            for row in postmarks if row["PostOfficeUID"]
+        ).encode("utf-8")
+
+        image_entries = []
+        image_files: list[tuple[str, bytes]] = []
+        total_bytes = sum(len(r["img"]) for r in live_images)
+        done_bytes = 0
+        for index, row in enumerate(images, 1):
+            entry = {
+                "uid": row["UID"], "office_uid": row["PostOfficeUID"],
+                "sha256": row["SHA256"], "size": 0, "ext": "",
+                "updated_at": row["UpdatedAt"], "deleted_at": row["DeletedAt"], "file": None,
+            }
+            if row["img"] is not None and not row["DeletedAt"]:
+                data = bytes(row["img"])
+                if compress_images:
+                    data, ext = _compress_image(data)
+                else:
+                    ext = _ext(data)
+                name = f"images/{row['UID']}.{ext}"
+                image_files.append((name, data))
+                entry.update({
+                    "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                    "ext": ext, "file": name,
+                })
+                done_bytes += len(row["img"])
+                if progress and (index % 5 == 0 or index == len(images)):
+                    progress("正在导出戳图", done_bytes, max(total_bytes, 1))
+            image_entries.append(entry)
+        images_blob = "".join(
+            json.dumps(entry, ensure_ascii=False) + "\n" for entry in image_entries
+        ).encode("utf-8")
+
         meta = {
             "format": FORMAT,
             "version": SYNC_FORMAT_VERSION,
@@ -105,70 +178,33 @@ def export_zip(db_path: str | Path, zip_path: str | Path, compress_images: bool 
             "device_id": device_id(conn),
             "device_name": device_name(),
             "image_mode": "compressed" if compress_images else "original",
+            "incremental_since": since or None,
             "counts": {
                 "offices": len(offices), "postmarks": len(postmarks),
-                "images": len(images), "image_files": len(live_images),
+                "images": len(images), "image_files": len(image_files),
+            },
+            "checksums": {
+                "data/offices.jsonl": {"sha256": hashlib.sha256(offices_blob).hexdigest(), "size": len(offices_blob)},
+                "data/postmarks.jsonl": {"sha256": hashlib.sha256(postmarks_blob).hexdigest(), "size": len(postmarks_blob)},
+                "data/images.jsonl": {"sha256": hashlib.sha256(images_blob).hexdigest(), "size": len(images_blob)},
             },
         }
-        total_bytes = sum(len(r["img"]) for r in live_images)
-        done_bytes = 0
         temp_zip = zip_path.with_suffix(zip_path.suffix + ".tmp")
-        with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        with zipfile.ZipFile(temp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
             zf.writestr("manifest.json", json.dumps(meta, ensure_ascii=False, indent=2))
-            with zf.open("data/offices.jsonl", "w") as fh:
-                for row in offices:
-                    fh.write((json.dumps({
-                        "uid": row["UID"], "province": row["Province"], "city": row["City"],
-                        "county": row["County"], "sitename": row["Sitename"],
-                        "zipcode": row["ZipCode"], "jinrong": row["Jinrong"],
-                        "address": row["Address"], "phone": row["Phone"], "time": row["Time"],
-                        "site_suffix": row["SiteSuffix"], "update_time": row["Update_time"],
-                        "updated_at": row["UpdatedAt"] or _ts(row["Update_time"]),
-                        "deleted_at": row["DeletedAt"],
-                    }, ensure_ascii=False) + "\n").encode("utf-8"))
-            with zf.open("data/postmarks.jsonl", "w") as fh:
-                for row in postmarks:
-                    if not row["PostOfficeUID"]:
-                        continue
-                    fh.write((json.dumps({
-                        "uid": row["UID"], "office_uid": row["PostOfficeUID"],
-                        "status_ri": row["Status_ri"], "note": row["Note"],
-                        "status_jing": row["Status_jing"], "jing_information": row["JingInformation"],
-                        "update_time": row["Update_time"],
-                        "updated_at": row["UpdatedAt"] or _ts(row["Update_time"]),
-                        "deleted_at": row["DeletedAt"],
-                    }, ensure_ascii=False) + "\n").encode("utf-8"))
-            image_entries = []
-            for index, row in enumerate(images, 1):
-                entry = {
-                    "uid": row["UID"], "office_uid": row["PostOfficeUID"],
-                    "sha256": row["SHA256"], "size": 0, "ext": "",
-                    "updated_at": row["UpdatedAt"], "deleted_at": row["DeletedAt"], "file": None,
-                }
-                if row["img"] is not None and not row["DeletedAt"]:
-                    data = bytes(row["img"])
-                    if compress_images:
-                        data, ext = _compress_image(data)
-                    else:
-                        ext = _ext(data)
-                    name = f"images/{row['UID']}.{ext}"
-                    zf.writestr(name, data)
-                    entry.update({
-                        "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
-                        "ext": ext, "file": name,
-                    })
-                    done_bytes += len(row["img"])
-                    if progress and (index % 5 == 0 or index == len(images)):
-                        progress("正在导出戳图", done_bytes, max(total_bytes, 1))
-                image_entries.append(entry)
-            zf.writestr(
-                "data/images.jsonl",
-                "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in image_entries).encode("utf-8"),
-            )
+            zf.writestr("data/offices.jsonl", offices_blob, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("data/postmarks.jsonl", postmarks_blob, compress_type=zipfile.ZIP_DEFLATED)
+            zf.writestr("data/images.jsonl", images_blob, compress_type=zipfile.ZIP_DEFLATED)
+            for name, data in image_files:
+                info = zipfile.ZipInfo(name)
+                info.compress_type = zipfile.ZIP_STORED
+                info.external_attr = 0o600 << 16
+                zf.writestr(info, data)
         temp_zip.replace(zip_path)
         return {
             "path": str(zip_path), "size": zip_path.stat().st_size,
             "counts": meta["counts"], "image_mode": meta["image_mode"],
+            "elapsed": round(time.time() - started, 2), "incremental_since": since,
         }
     finally:
         conn.close()
@@ -201,14 +237,64 @@ def _read_jsonl(zf: zipfile.ZipFile, name: str) -> list[dict]:
     return result
 
 
+def _validate_archive(zf: zipfile.ZipFile, manifest: dict) -> None:
+    infos = zf.infolist()
+    if len(infos) > MAX_MEMBERS:
+        raise SyncError("同步包文件数量异常，已拒绝导入")
+    total = 0
+    for info in infos:
+        name = info.filename
+        if name in ("manifest.json", "data/offices.jsonl", "data/postmarks.jsonl", "data/images.jsonl"):
+            pass
+        elif IMAGE_NAME_RE.match(name):
+            if info.file_size > MAX_IMAGE_BYTES:
+                raise SyncError(f"图片过大：{name}")
+        else:
+            raise SyncError(f"同步包包含不允许的文件：{name}")
+        total += max(0, info.file_size)
+        if total > MAX_TOTAL_UNCOMPRESSED:
+            raise SyncError("同步包解压体积过大，已拒绝导入")
+    checksums = manifest.get("checksums") or {}
+    for name, expected in checksums.items():
+        if name not in ("data/offices.jsonl", "data/postmarks.jsonl", "data/images.jsonl"):
+            continue
+        try:
+            raw = zf.read(name)
+        except KeyError:
+            raise SyncError(f"同步包缺少 {name}")
+        if hashlib.sha256(raw).hexdigest() != expected.get("sha256"):
+            raise SyncError(f"同步包校验失败：{name} 内容与清单不一致")
+
+
+_OFFICE_COMPARE_FIELDS = [
+    ("province", "Province"), ("city", "City"), ("county", "County"), ("sitename", "Sitename"),
+    ("zipcode", "ZipCode"), ("jinrong", "Jinrong"), ("address", "Address"), ("phone", "Phone"),
+    ("time", "Time"), ("site_suffix", "SiteSuffix"), ("favorite", "Favorite"),
+    ("latitude", "Latitude"), ("longitude", "Longitude"), ("geo_precision", "GeoPrecision"),
+]
+
+
+def _office_differs(item: dict, local) -> bool:
+    for key, column in _OFFICE_COMPARE_FIELDS:
+        a = item.get(key)
+        b = local[column]
+        if key == "favorite":
+            if int(a or 0) != int(b or 0):
+                return True
+        elif (a if a is not None else "") != (b if b is not None else ""):
+            return True
+    return False
+
+
 def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path | None = None,
               apply: bool = True,
               progress: Optional[Callable[[str, int, int], None]] = None) -> dict:
     db_path = Path(db_path)
+    started = time.time()
     manifest = read_manifest(zip_path)
     backup_path = None
-    if apply:
-        backup_path = _backup(db_path, Path(backup_dir) if backup_dir else None)
+    if apply and backup_dir:
+        backup_path = backup_mod.create_backup(db_path, Path(backup_dir), "导入前")
 
     report = {
         "manifest": manifest,
@@ -217,11 +303,14 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
         "postmarks": {"added": 0, "updated": 0, "deleted": 0, "skipped": 0},
         "images": {"added": 0, "updated": 0, "deleted": 0, "skipped": 0},
         "conflicts": 0,
+        "conflicts_resolved": 0,
     }
     conn = connect(db_path)
     conn.isolation_level = None
     try:
         conn.execute("BEGIN IMMEDIATE")
+        local_device = get_meta(conn, "device_id")
+        remote_device = str(manifest.get("device_id") or "")
         local_offices = {r["UID"]: r for r in conn.execute('SELECT * FROM "PostOfficeInformation"').fetchall() if r["UID"]}
         natural = {}
         for row in local_offices.values():
@@ -230,6 +319,7 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
         office_map: dict[str, int] = {uid: row["ID"] for uid, row in local_offices.items()}
 
         with zipfile.ZipFile(zip_path) as zf:
+            _validate_archive(zf, manifest)
             offices = _read_jsonl(zf, "data/offices.jsonl")
             postmarks = _read_jsonl(zf, "data/postmarks.jsonl")
             images = _read_jsonl(zf, "data/images.jsonl")
@@ -246,35 +336,36 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                         report["offices"]["skipped"] += 1
                         continue
                     else:
-                        uid = __import__("uuid").uuid4().hex
+                        uid = uuid.uuid4().hex
                         item["uid"] = uid
                 local = local_offices.get(uid)
                 incoming_ts = _ts(item.get("updated_at"))
                 if local is not None:
                     local_ts = _ts(local["UpdatedAt"])
-                    if incoming_ts > local_ts:
+                    differs = _office_differs(item, local)
+                    incoming_wins = incoming_ts > local_ts
+                    if incoming_ts == local_ts and differs:
+                        report["conflicts"] += 1
+                        if remote_device and local_device and remote_device > local_device:
+                            incoming_wins = True
+                            report["conflicts_resolved"] += 1
+                    if incoming_wins and (incoming_ts > local_ts or differs):
                         deleted = item.get("deleted_at")
                         conn.execute(
                             'UPDATE "PostOfficeInformation" SET "Province"=?, "City"=?, "County"=?, "Sitename"=?, '
                             '"ZipCode"=?, "Jinrong"=?, "Address"=?, "Phone"=?, "Time"=?, "SiteSuffix"=?, '
-                            '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=? WHERE "ID"=?',
+                            '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "Latitude"=?, "Longitude"=?, '
+                            '"GeoPrecision"=?, "Favorite"=? WHERE "ID"=?',
                             (item.get("province"), item.get("city"), item.get("county"), item.get("sitename"),
                              item.get("zipcode"), item.get("jinrong"), item.get("address"), item.get("phone"),
                              item.get("time"), item.get("site_suffix"), item.get("update_time") or utc_now()[:10],
-                             incoming_ts, deleted, local["ID"]),
+                             incoming_ts, deleted, item.get("latitude"), item.get("longitude"),
+                             item.get("geo_precision"), int(item.get("favorite") or 0), local["ID"]),
                         )
                         if deleted and not local["DeletedAt"]:
                             report["offices"]["deleted"] += 1
                         else:
                             report["offices"]["updated"] += 1
-                    elif incoming_ts == local_ts and any(
-                            (item.get(k) or "") != (local[v] or "") for k, v in (
-                                ("province", "Province"), ("city", "City"), ("county", "County"),
-                                ("sitename", "Sitename"), ("zipcode", "ZipCode"), ("address", "Address"),
-                                ("phone", "Phone"), ("time", "Time"))
-                    ):
-                        report["conflicts"] += 1
-                        report["offices"]["skipped"] += 1
                     else:
                         report["offices"]["skipped"] += 1
                 else:
@@ -284,12 +375,14 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                     cursor = conn.execute(
                         'INSERT INTO "PostOfficeInformation" '
                         '("Province","City","County","Sitename","ZipCode","Jinrong","Address","Phone","Time",'
-                        '"SiteSuffix","Update_time","UID","UpdatedAt","DeletedAt") '
-                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        '"SiteSuffix","Update_time","UID","UpdatedAt","DeletedAt","Latitude","Longitude",'
+                        '"GeoPrecision","Favorite") '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (item.get("province"), item.get("city"), item.get("county"), item.get("sitename"),
                          item.get("zipcode"), item.get("jinrong"), item.get("address"), item.get("phone"),
                          item.get("time"), item.get("site_suffix"), item.get("update_time") or utc_now()[:10],
-                         uid, incoming_ts, None),
+                         uid, incoming_ts, None, item.get("latitude"), item.get("longitude"),
+                         item.get("geo_precision"), int(item.get("favorite") or 0)),
                     )
                     office_map[uid] = cursor.lastrowid
                     report["offices"]["added"] += 1
@@ -338,7 +431,7 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
             local_images = {r["UID"]: r for r in conn.execute('SELECT * FROM "Image"').fetchall() if r["UID"]}
             total = len(images)
             for index, item in enumerate(images, 1):
-                if progress:
+                if progress and (index % 3 == 0 or index == total):
                     progress("正在合并戳图", index, max(total, 1))
                 office_uid = item.get("office_uid") or ""
                 office_id = office_map.get(office_uid)
@@ -349,9 +442,16 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                 incoming_ts = _ts(item.get("updated_at"))
                 data = None
                 if item.get("file") and not item.get("deleted_at"):
+                    name = str(item["file"])
+                    if not IMAGE_NAME_RE.match(name):
+                        report["images"]["skipped"] += 1
+                        continue
                     try:
-                        data = zf.read(item["file"])
+                        data = zf.read(name)
                     except KeyError:
+                        data = None
+                    if data is not None and item.get("sha256") and hashlib.sha256(data).hexdigest() != item["sha256"]:
+                        report["conflicts"] += 1
                         data = None
                 if local:
                     if incoming_ts > _ts(local["UpdatedAt"]):
@@ -379,9 +479,9 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                         continue
                     conn.execute(
                         'INSERT INTO "Image" '
-                        '("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt") VALUES (?,?,?,?,?,?)',
+                        '("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt","DeletedAt") VALUES (?,?,?,?,?,?,?)',
                         (office_id, data, item.get("uid"), office_uid,
-                         hashlib.sha256(data).hexdigest(), incoming_ts),
+                         hashlib.sha256(data).hexdigest(), incoming_ts, None),
                     )
                     report["images"]["added"] += 1
 
@@ -389,12 +489,15 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
             conn.execute("COMMIT")
         else:
             conn.execute("ROLLBACK")
+        report["elapsed"] = round(time.time() - started, 2)
         return report
     except Exception as exc:
         try:
             conn.execute("ROLLBACK")
         except Exception:
             pass
+        if isinstance(exc, SyncError):
+            raise
         raise SyncError(f"导入失败，已回滚：{exc}") from exc
     finally:
         conn.close()
