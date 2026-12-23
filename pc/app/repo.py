@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from datetime import date
+from collections import Counter
+from datetime import date, datetime, timedelta
 from typing import Iterable, Optional
 
+from . import achievements as achievement_engine
 from .db import sha256_bytes, utc_now
 
 SORTS = {
@@ -485,37 +487,12 @@ def province_progress(conn: sqlite3.Connection) -> list[dict]:
 
 
 def achievements(conn: sqlite3.Connection) -> list[dict]:
-    counts = postmark_counts(conn)
-    total_collected = counts["ri_done"] + counts["jing_done"]
-    provinces = province_progress(conn)
-    cleared = sum(1 for item in provinces if item["total"] > 0 and item["completed"] == item["total"])
-    lit = sum(1 for item in provinces if item["ri_done"] + item["jing_done"] > 0)
-    images = gallery_count(conn)
-    counties = conn.execute(
-        '''SELECT COUNT(DISTINCT p."County") FROM "PostOfficeInformation" p
-           JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
-           WHERE p."DeletedAt" IS NULL AND (pm."Status_ri" = 1 OR pm."Status_jing" = 1)'''
-    ).fetchone()[0]
+    """兼容旧接口：返回成就条目列表（完整汇总见 achievement_summary）。"""
+    return achievement_engine.compute_achievements(conn)["items"]
 
-    def item(key: str, title: str, desc: str, current: int, target: int) -> dict:
-        return {
-            "key": key, "title": title, "desc": desc,
-            "current": int(current), "target": int(target),
-            "progress": min(1.0, current / target if target else 0.0),
-            "unlocked": current >= target,
-        }
 
-    return [
-        item("first", "第一枚邮戳", "集到第一枚日戳或景戳", total_collected, 1),
-        item("ri10", "日戳新手", "收集 10 枚日戳", counts["ri_done"], 10),
-        item("ri50", "跑戳达人", "收集 50 枚日戳", counts["ri_done"], 50),
-        item("ri100", "百戳成册", "收集 100 枚日戳", counts["ri_done"], 100),
-        item("jing10", "寻景十枚", "收集 10 枚风景戳", counts["jing_done"], 10),
-        item("county5", "五县足迹", "在 5 个不同区县盖过戳", counties, 5),
-        item("province3", "点亮三省", "在 3 个省份留下邮戳", lit, 3),
-        item("clear1", "省域大满贯", "完整集齐任意一个省的日戳与景戳", cleared, 1),
-        item("gallery10", "戳卡收藏家", "上传 10 张戳卡图片", images, 10),
-    ]
+def achievement_summary(conn: sqlite3.Connection) -> dict:
+    return achievement_engine.compute_achievements(conn)
 
 
 def log_event(conn: sqlite3.Connection, kind: str, summary: str, device: str = "") -> None:
@@ -541,6 +518,185 @@ def list_logs(conn: sqlite3.Connection, limit: int = 30) -> list[sqlite3.Row]:
         return []
 
 
+def _daily_activity(conn: sqlite3.Connection) -> Counter:
+    """按自然日统计活跃：每条同步/操作日志记一次；仅有邮戳更新日期时补记 1 次。"""
+    days: Counter = Counter()
+    try:
+        for row in conn.execute('SELECT "Ts" FROM "SyncLog"'):
+            raw = str(row[0] or "").strip()
+            if len(raw) >= 10:
+                try:
+                    days[date.fromisoformat(raw[:10])] += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        for row in conn.execute('SELECT DISTINCT "Update_time" FROM "Postmark" WHERE "DeletedAt" IS NULL'):
+            raw = str(row[0] or "").strip()
+            if len(raw) >= 10:
+                try:
+                    day = date.fromisoformat(raw[:10])
+                except Exception:
+                    continue
+                if days.get(day, 0) == 0:
+                    days[day] += 1
+    except Exception:
+        pass
+    return days
+
+
+def _streaks(days: set) -> tuple[int, int]:
+    if not days:
+        return 0, 0
+    ordered = sorted(days)
+    longest = run = 1
+    for prev, cur in zip(ordered, ordered[1:]):
+        if (cur - prev).days == 1:
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 1
+    today = date.today()
+    cursor = today if today in days else today - timedelta(days=1)
+    current = 0
+    while cursor in days:
+        current += 1
+        cursor -= timedelta(days=1)
+    return current, longest
+
+
+def stats_overview(conn: sqlite3.Connection) -> dict:
+    """v3.1 统计中心数据：完成度构成、活跃热力、月度趋势、省份/城市排行与成就汇总。"""
+    completion = completion_data(conn)
+    pm = postmark_counts(conn)
+    provinces = province_progress(conn)
+    summary = achievement_engine.compute_achievements(conn)
+    daily = _daily_activity(conn)
+    day_set = set(daily.keys())
+    current_streak, longest_streak = _streaks(day_set)
+
+    today = date.today()
+    # 近 12 个月（含本月）
+    months: list[dict] = []
+    y, m = today.year, today.month
+    month_keys = []
+    for _ in range(12):
+        month_keys.append(f"{y:04d}-{m:02d}")
+        m -= 1
+        if m == 0:
+            m = 12
+            y -= 1
+    month_keys.reverse()
+    for key in month_keys:
+        day_count = sum(1 for d in day_set if f"{d.year:04d}-{d.month:02d}" == key)
+        events = sum(c for d, c in daily.items() if f"{d.year:04d}-{d.month:02d}" == key)
+        months.append({"month": key, "label": key[2:].replace("-", "/"), "days": day_count, "events": events})
+
+    # 近 182 天热力图（按周对齐，周一为一周开始）
+    heatmap: list[dict] = []
+    start = today - timedelta(days=181)
+    start -= timedelta(days=start.weekday())
+    cursor = start
+    while cursor <= today:
+        heatmap.append({"date": cursor.isoformat(), "count": int(daily.get(cursor, 0))})
+        cursor += timedelta(days=1)
+    # 末尾补齐到整周，保证热力图按 7 行矩阵稳定渲染
+    while len(heatmap) % 7 != 0:
+        heatmap.append({"date": cursor.isoformat(), "count": 0})
+        cursor += timedelta(days=1)
+
+    # 城市排行（有戳的网点数）
+    try:
+        city_rows = conn.execute(
+            '''SELECT p."Province" AS prov, p."City" AS city,
+                      SUM(CASE WHEN COALESCE(pm."Status_ri",0)=1 OR COALESCE(pm."Status_jing",0)=1 THEN 1 ELSE 0 END) AS collected,
+                      COUNT(*) AS total
+               FROM "PostOfficeInformation" p
+               LEFT JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
+               WHERE p."DeletedAt" IS NULL
+               GROUP BY p."Province", p."City"
+               HAVING collected > 0
+               ORDER BY collected DESC, p."Province", p."City" LIMIT 10'''
+        ).fetchall()
+        top_cities = [{"province": r["prov"], "city": r["city"] or "未知", "collected": r["collected"],
+                       "total": r["total"]} for r in city_rows]
+    except Exception:
+        top_cities = []
+
+    # 省份完成率分布
+    buckets = [("0%", 0, 0), ("1-25%", 0.01, 25), ("25-50%", 25.01, 50), ("50-75%", 50.01, 75),
+               ("75-99%", 75.01, 99.99), ("100%", 100, 100)]
+    province_buckets = []
+    for label, low, high in buckets:
+        count = sum(1 for p in provinces if low <= p["rate"] <= high)
+        province_buckets.append({"label": label, "count": count})
+
+    located = conn.execute(
+        'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND "Latitude" IS NOT NULL AND "Longitude" IS NOT NULL'
+    ).fetchone()[0] or 0
+    try:
+        counties_total = conn.execute(
+            '''SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE("Province",'') || '|' || COALESCE("City",'') || '|' || COALESCE("County",'')
+               FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL)'''
+        ).fetchone()[0] or 0
+        cities_total = conn.execute(
+            '''SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE("Province",'') || '|' || COALESCE("City",'')
+               FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL)'''
+        ).fetchone()[0] or 0
+    except Exception:
+        counties_total = cities_total = 0
+    collected_counties = conn.execute(
+        '''SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(p."Province",'') || '|' || COALESCE(p."City",'') || '|' || COALESCE(p."County",'')
+           FROM "PostOfficeInformation" p JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
+           WHERE p."DeletedAt" IS NULL AND (COALESCE(pm."Status_ri",0)=1 OR COALESCE(pm."Status_jing",0)=1))'''
+    ).fetchone()[0] or 0
+    collected_cities = conn.execute(
+        '''SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(p."Province",'') || '|' || COALESCE(p."City",'')
+           FROM "PostOfficeInformation" p JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
+           WHERE p."DeletedAt" IS NULL AND (COALESCE(pm."Status_ri",0)=1 OR COALESCE(pm."Status_jing",0)=1))'''
+    ).fetchone()[0] or 0
+    notes = 0
+    try:
+        notes = conn.execute(
+            '''SELECT COUNT(*) FROM "Postmark" pm JOIN "PostOfficeInformation" p ON p."ID" = pm."PostOfficeID"
+               WHERE p."DeletedAt" IS NULL AND pm."DeletedAt" IS NULL AND TRIM(COALESCE(pm."Note",'')) != '' '''
+        ).fetchone()[0] or 0
+    except Exception:
+        pass
+
+    return {
+        "completion": {
+            "total": completion["total"], "completed": completion["completed"],
+            "partial": completion["partial"], "not_completed": completion["not_completed"],
+            "rate": completion["rate"],
+        },
+        "postmark": pm,
+        "provinces": provinces,
+        "top_cities": top_cities,
+        "province_buckets": province_buckets,
+        "months": months,
+        "heatmap": heatmap,
+        "streak_current": current_streak,
+        "streak_longest": longest_streak,
+        "active_days": len(day_set),
+        "events_total": sum(daily.values()),
+        "achievements": summary,
+        "coverage": {
+            "provinces_total": len(provinces),
+            "provinces_lit": sum(1 for p in provinces if p["ri_done"] + p["jing_done"] > 0),
+            "provinces_cleared": sum(1 for p in provinces if p["total"] > 0 and p["completed"] == p["total"]),
+            "cities_total": cities_total, "cities_collected": collected_cities,
+            "counties_total": counties_total, "counties_collected": collected_counties,
+            "located": located, "offices": completion["total"],
+            "notes": notes,
+            "favorites": conn.execute(
+                'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND COALESCE("Favorite",0) = 1'
+            ).fetchone()[0] or 0,
+        },
+    }
+
+
 def dashboard_stats(conn: sqlite3.Connection) -> dict:
     completion = completion_data(conn)
     counts = database_counts(conn)
@@ -548,6 +704,7 @@ def dashboard_stats(conn: sqlite3.Connection) -> dict:
     favorites = conn.execute(
         'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND COALESCE("Favorite", 0) = 1'
     ).fetchone()[0]
+    summary = achievement_engine.compute_achievements(conn)
     return {
         "counts": counts,
         "postmark": postmark_counts(conn),
@@ -559,6 +716,7 @@ def dashboard_stats(conn: sqlite3.Connection) -> dict:
         "provinces": province_progress(conn),
         "favorites": favorites,
         "geo": geo,
-        "achievements": achievements(conn),
+        "achievements": summary["items"],
+        "achievement_summary": summary,
         "logs": [dict(row) for row in list_logs(conn, 12)],
     }

@@ -5,6 +5,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
 import java.time.LocalDate
+import java.time.YearMonth
 
 data class UnlocatedRow(
     val id: Long, val uid: String, val province: String?, val city: String?,
@@ -577,19 +578,241 @@ class Repository(private val helper: StampDb) {
         return list
     }
 
-    private fun achievements(counts: DbCounts, completion: CompletionData, jingDone: Int, provinces: List<ProvinceProgress>): List<Achievement> {
-        val located = geoCounts().first
-        val fav = favoriteCount()
-        return listOf(
-            Achievement("first", "第一枚", "收集到第一枚邮戳", completion.completed >= 1, "📮"),
-            Achievement("ri10", "十戳达人", "收集 10 个日戳", counts.postmarks >= 10 && completion.completed + completion.partial >= 10, "🔟"),
-            Achievement("ri100", "百戳藏家", "收集 100 个日戳", completion.completed >= 100, "💯"),
-            Achievement("jing10", "景戳寻宝", "收集 10 个景戳", jingDone >= 10, "🏞️"),
-            Achievement("image10", "戳影记录", "上传 10 张戳图", counts.images >= 10, "📷"),
-            Achievement("fav5", "心头好", "收藏 5 个网点", fav >= 5, "⭐"),
-            Achievement("map50", "地图行者", "定位 50 个网点", located >= 50, "🗺️"),
-            Achievement("province", "一省通关", "任一省份完成率 100%", provinces.any { it.total > 0 && it.completed == it.total }, "🏆"),
-            Achievement("hundred", "百局全藏", "收集 100 个网点邮戳", completion.completed >= 100, "🌟"),
+    // ---------- 成就与统计（v3.1，与 PC 端对齐） ----------
+    private fun parseDay(raw: String?): LocalDate? {
+        val text = raw?.trim().orEmpty()
+        if (text.length < 10) return null
+        return runCatching { LocalDate.parse(text.substring(0, 10)) }.getOrNull()
+    }
+
+    private fun dailyActivity(): Map<LocalDate, Int> {
+        val days = mutableMapOf<LocalDate, Int>()
+        runCatching {
+            db.rawQuery("SELECT CreatedAt FROM SyncLog", null).use { c ->
+                while (c.moveToNext()) {
+                    parseDay(c.getString(0))?.let { days[it] = (days[it] ?: 0) + 1 }
+                }
+            }
+        }
+        runCatching {
+            db.rawQuery("SELECT DISTINCT Update_time FROM Postmark WHERE DeletedAt IS NULL OR DeletedAt=''", null).use { c ->
+                while (c.moveToNext()) {
+                    parseDay(c.getString(0))?.let { day -> if ((days[day] ?: 0) == 0) days[day] = 1 }
+                }
+            }
+        }
+        return days
+    }
+
+    private fun streaks(days: Set<LocalDate>): Pair<Int, Int> {
+        if (days.isEmpty()) return 0 to 0
+        val ordered = days.sorted()
+        var longest = 1
+        var run = 1
+        for (i in 1 until ordered.size) {
+            run = if (ordered[i].toEpochDay() - ordered[i - 1].toEpochDay() == 1L) run + 1 else 1
+            if (run > longest) longest = run
+        }
+        val today = LocalDate.now()
+        var cursor = if (today in days) today else today.minusDays(1)
+        var current = 0
+        while (cursor in days) {
+            current++
+            cursor = cursor.minusDays(1)
+        }
+        return current to longest
+    }
+
+    fun achievementMetrics(): AchievementMetrics {
+        var offices = 0; var riDone = 0; var jingDone = 0; var completed = 0; var partial = 0; var located = 0
+        db.rawQuery(
+            "SELECT COUNT(*), " +
+                "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 THEN 1 ELSE 0 END), " +
+                "SUM(CASE WHEN COALESCE(pm.Status_jing,0)=1 THEN 1 ELSE 0 END), " +
+                "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 AND COALESCE(pm.Status_jing,0) IN (1,2) THEN 1 ELSE 0 END), " +
+                "SUM(CASE WHEN NOT (COALESCE(pm.Status_ri,0)=1 AND COALESCE(pm.Status_jing,0) IN (1,2)) " +
+                "AND (COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1) THEN 1 ELSE 0 END), " +
+                "SUM(CASE WHEN p.Latitude IS NOT NULL AND p.Longitude IS NOT NULL THEN 1 ELSE 0 END) " +
+                "FROM PostOfficeInformation p LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                "WHERE p.DeletedAt IS NULL OR p.DeletedAt=''", null
+        ).use { c ->
+            if (c.moveToFirst()) {
+                offices = c.getInt(0); riDone = c.getInt(1); jingDone = c.getInt(2)
+                completed = c.getInt(3); partial = c.getInt(4); located = c.getInt(5)
+            }
+        }
+        var provinceLit = 0; var provinceClear = 0; var provinceMax = 0
+        runCatching {
+            db.rawQuery(
+                "SELECT COUNT(*) AS total, " +
+                    "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 AND COALESCE(pm.Status_jing,0) IN (1,2) THEN 1 ELSE 0 END) AS done, " +
+                    "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1 THEN 1 ELSE 0 END) AS lit " +
+                    "FROM PostOfficeInformation p LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND p.Province IS NOT NULL AND p.Province!='' " +
+                    "GROUP BY p.Province", null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val total = c.getInt(0); val done = c.getInt(1); val lit = c.getInt(2)
+                    if (lit > 0) provinceLit++
+                    if (total > 0 && done == total) provinceClear++
+                    if (lit > provinceMax) provinceMax = lit
+                }
+            }
+        }
+        fun distinctCollected(expr: String): Int {
+            var n = 0
+            runCatching {
+                db.rawQuery(
+                    "SELECT COUNT(*) FROM (SELECT DISTINCT $expr FROM PostOfficeInformation p " +
+                        "JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                        "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1))",
+                    null
+                ).use { c -> if (c.moveToFirst()) n = c.getInt(0) }
+            }
+            return n
+        }
+        val counties = distinctCollected("COALESCE(p.Province,'')||'|'||COALESCE(p.City,'')||'|'||COALESCE(p.County,'')")
+        val cities = distinctCollected("COALESCE(p.Province,'')||'|'||COALESCE(p.City,'')")
+        var cityMax = 0
+        runCatching {
+            db.rawQuery(
+                "SELECT COUNT(*) FROM PostOfficeInformation p " +
+                    "JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1) " +
+                    "GROUP BY COALESCE(p.Province,''), COALESCE(p.City,'')", null
+            ).use { c -> while (c.moveToNext()) { val n = c.getInt(0); if (n > cityMax) cityMax = n } }
+        }
+        var favorites = 0; var notes = 0; var jingNotes = 0; var triple = 0
+        runCatching {
+            db.rawQuery("SELECT COUNT(*) FROM PostOfficeInformation WHERE (DeletedAt IS NULL OR DeletedAt='') AND COALESCE(Favorite,0)=1", null)
+                .use { c -> if (c.moveToFirst()) favorites = c.getInt(0) }
+            db.rawQuery(
+                "SELECT COUNT(*) FROM Postmark pm JOIN PostOfficeInformation p ON p.ID=pm.PostOfficeID " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') AND TRIM(COALESCE(pm.Note,''))!=''", null
+            ).use { c -> if (c.moveToFirst()) notes = c.getInt(0) }
+            db.rawQuery(
+                "SELECT COUNT(*) FROM Postmark pm JOIN PostOfficeInformation p ON p.ID=pm.PostOfficeID " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                    "AND pm.Status_jing=1 AND TRIM(COALESCE(pm.JingInformation,''))!=''", null
+            ).use { c -> if (c.moveToFirst()) jingNotes = c.getInt(0) }
+            db.rawQuery(
+                "SELECT COUNT(DISTINCT p.ID) FROM PostOfficeInformation p " +
+                    "JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND pm.Status_ri=1 AND pm.Status_jing IN (1,2) " +
+                    "AND EXISTS (SELECT 1 FROM Image img WHERE img.PostOfficeID=p.ID AND (img.DeletedAt IS NULL OR img.DeletedAt=''))", null
+            ).use { c -> if (c.moveToFirst()) triple = c.getInt(0) }
+        }
+        val images = galleryCount()
+
+        var nightEvents = 0; var backupLogs = 0; var syncLogs = 0
+        val daySet = mutableSetOf<LocalDate>()
+        val years = mutableSetOf<Int>()
+        runCatching {
+            db.rawQuery("SELECT Category, CreatedAt FROM SyncLog", null).use { c ->
+                while (c.moveToNext()) {
+                    val category = c.getString(0) ?: ""
+                    val ts = c.getString(1) ?: ""
+                    when {
+                        category == "backup" -> backupLogs++
+                        category == "sync" || category == "lan" -> syncLogs++
+                    }
+                    parseDay(ts)?.let { daySet.add(it); years.add(it.year) }
+                    runCatching {
+                        val normalized = ts.replace("Z", "+00:00")
+                        val moment = java.time.OffsetDateTime.parse(normalized)
+                        if (moment.hour in 0..5) nightEvents++
+                    }.onFailure {
+                        if (ts.length >= 13) ts.substring(11, 13).toIntOrNull()?.let { h -> if (h in 0..5) nightEvents++ }
+                    }
+                }
+            }
+            db.rawQuery("SELECT DISTINCT Update_time FROM Postmark WHERE DeletedAt IS NULL OR DeletedAt=''", null).use { c ->
+                while (c.moveToNext()) {
+                    parseDay(c.getString(0))?.let { daySet.add(it); years.add(it.year) }
+                }
+            }
+        }
+        val (streakCurrent, streakLongest) = streaks(daySet)
+        return AchievementMetrics(
+            offices = offices, riDone = riDone, jingDone = jingDone, completed = completed, partial = partial,
+            totalCollected = riDone + jingDone, rate = if (offices > 0) completed * 100.0 / offices else 0.0,
+            provinceLit = provinceLit, provinceClear = provinceClear, provinceMaxCollected = provinceMax,
+            cities = cities, counties = counties, cityMaxCollected = cityMax, located = located,
+            favorites = favorites, images = images, notes = notes, jingNotes = jingNotes, triple = triple,
+            activeDays = daySet.size, nightEvents = nightEvents, yearsActive = years.size,
+            backupLogs = backupLogs, syncLogs = syncLogs,
+            streakLongest = streakLongest, streakCurrent = streakCurrent,
+        )
+    }
+
+    fun achievementSummary(): AchievementSummary = AchievementEngine.compute(achievementMetrics())
+
+    fun statsOverview(): StatsOverview {
+        val completion = completion("", "", "")
+        val pm = postmarkCounts()
+        val provinces = provinceProgress()
+        val metrics = achievementMetrics()
+        val summary = AchievementEngine.compute(metrics)
+        val daily = dailyActivity()
+        val today = LocalDate.now()
+        val monthKeys = (11 downTo 0).map { YearMonth.from(today).minusMonths(it.toLong()) }
+        val months = monthKeys.map { ym ->
+            val prefix = "%04d-%02d".format(ym.year, ym.monthValue)
+            val inMonth = daily.filterKeys { "%04d-%02d".format(it.year, it.monthValue) == prefix }
+            MonthActivity(label = prefix.substring(2).replace("-", "/"), days = inMonth.size, events = inMonth.values.sum())
+        }
+        val heatmap = mutableListOf<DayActivity>()
+        var cursor = today.minusDays(181)
+        cursor = cursor.minusDays((cursor.dayOfWeek.value - 1).toLong())
+        while (!cursor.isAfter(today)) {
+            heatmap.add(DayActivity(cursor.toString(), daily[cursor] ?: 0))
+            cursor = cursor.plusDays(1)
+        }
+        while (heatmap.size % 7 != 0) {
+            heatmap.add(DayActivity(cursor.toString(), 0))
+            cursor = cursor.plusDays(1)
+        }
+        val topCities = mutableListOf<CityRank>()
+        runCatching {
+            db.rawQuery(
+                "SELECT p.Province, p.City, COUNT(*) AS total, " +
+                    "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1 THEN 1 ELSE 0 END) AS collected " +
+                    "FROM PostOfficeInformation p LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
+                    "WHERE p.DeletedAt IS NULL OR p.DeletedAt='' GROUP BY p.Province, p.City " +
+                    "HAVING collected > 0 ORDER BY collected DESC, p.Province, p.City LIMIT 10", null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    topCities.add(CityRank(c.getString(0), c.getString(1) ?: "未知", c.getInt(3), c.getInt(2)))
+                }
+            }
+        }
+        val buckets = listOf(
+            Triple("0%", 0.0, 0.0), Triple("1-25%", 0.01, 25.0), Triple("25-50%", 25.01, 50.0),
+            Triple("50-75%", 50.01, 75.0), Triple("75-99%", 75.01, 99.99), Triple("100%", 100.0, 100.0),
+        )
+        val provinceBuckets = buckets.map { (label, low, high) ->
+            ProvinceBucket(label, provinces.count { it.rate >= low && it.rate <= high })
+        }
+        var countiesTotal = 0; var citiesTotal = 0
+        runCatching {
+            db.rawQuery("SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(Province,'')||'|'||COALESCE(City,'')||'|'||COALESCE(County,'') FROM PostOfficeInformation WHERE DeletedAt IS NULL OR DeletedAt='')", null)
+                .use { c -> if (c.moveToFirst()) countiesTotal = c.getInt(0) }
+            db.rawQuery("SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(Province,'')||'|'||COALESCE(City,'') FROM PostOfficeInformation WHERE DeletedAt IS NULL OR DeletedAt='')", null)
+                .use { c -> if (c.moveToFirst()) citiesTotal = c.getInt(0) }
+        }
+        val coverage = Coverage(
+            provincesTotal = provinces.size, provincesLit = metrics.provinceLit, provincesCleared = metrics.provinceClear,
+            citiesTotal = citiesTotal, citiesCollected = metrics.cities,
+            countiesTotal = countiesTotal, countiesCollected = metrics.counties,
+            located = metrics.located,
+            offices = completion.total, notes = metrics.notes, favorites = metrics.favorites,
+        )
+        return StatsOverview(
+            completion = completion, postmark = pm, provinces = provinces, topCities = topCities,
+            provinceBuckets = provinceBuckets, months = months, heatmap = heatmap,
+            streakCurrent = metrics.streakCurrent, streakLongest = metrics.streakLongest,
+            activeDays = metrics.activeDays, eventsTotal = daily.values.sum(),
+            achievements = summary, coverage = coverage,
         )
     }
 
@@ -600,8 +823,12 @@ class Repository(private val helper: StampDb) {
         val prov = provinceProgress()
         val logs = listLogs(12)
         val (located, _) = geoCounts()
-        return DashboardData(counts, completion, pm, prov, achievements(counts, completion, pm.jingDone, prov),
-            logs, favoriteCount(), located)
+        val metrics = achievementMetrics()
+        val summary = AchievementEngine.compute(metrics)
+        return DashboardData(
+            counts, completion, pm, prov, summary.items, logs, favoriteCount(), located,
+            achievementSummary = summary, streakCurrent = metrics.streakCurrent, activeDays = metrics.activeDays,
+        )
     }
 
     fun addLog(category: String, summary: String) {

@@ -37,7 +37,7 @@ def window(qapp, seeded_db, tmp_path):
 
 
 def test_all_pages_navigate_and_render(window, qapp):
-    for key in ["dashboard", "offices", "map", "stats", "gallery", "sync", "update", "settings"]:
+    for key in ["dashboard", "offices", "map", "stats", "achievements", "gallery", "sync", "update", "settings"]:
         window.navigate(key)
         qapp.processEvents()
         assert window.stackedWidget.currentWidget() is window.pages[key]
@@ -104,6 +104,14 @@ def test_stats_and_gallery(window, qapp):
     qapp.processEvents()
     stats = window.pages["stats"]
     assert stats.table.rowCount() >= 1
+    assert len(stats.province_bars._rows) >= 1
+    assert stats.month_bars._months
+    assert len(stats.heatmap._days) % 7 == 0
+    window.navigate("achievements")
+    qapp.processEvents()
+    ach = window.pages["achievements"]
+    assert ach._summary["total"] >= 60
+    assert ach.wall_flow.count() >= 60
     stats.pivot.setCurrentItem("未集统计") if hasattr(stats.pivot, "setCurrentItem") else None
     qapp.processEvents()
     window.navigate("gallery")

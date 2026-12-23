@@ -1,4 +1,8 @@
 # ===== 私有数据：仅本地测试，禁止提交/上传 =====
+/settings.json
+/settings.tmp
+/cache/
+error.log
 /data/
 /backups/
 /exports/

@@ -9,6 +9,7 @@ from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition
 from ..config import APP_NAME, APP_VERSION, backups_dir
 from ..context import AppContext
 from . import theme, widgets
+from .achievements_page import AchievementsPage
 from .dashboard_page import DashboardPage
 from .gallery_page import GalleryPage
 from .map_page import MapPage
@@ -23,6 +24,7 @@ NAV_ITEMS = [
     ("offices", "网点管理", FluentIcon.LIBRARY),
     ("map", "邮戳地图", FluentIcon.GLOBE),
     ("stats", "统计中心", FluentIcon.PIE_SINGLE),
+    ("achievements", "成就中心", FluentIcon.CERTIFICATE),
     ("gallery", "戳卡画廊", FluentIcon.PHOTO),
     ("sync", "数据同步", FluentIcon.SYNC),
     ("update", "官网更新", FluentIcon.CLOUD_DOWNLOAD),
@@ -46,6 +48,7 @@ class MainWindow(FluentWindow):
         self.pages["offices"] = OfficesPage(self.ctx)
         self.pages["map"] = MapPage(self.ctx)
         self.pages["stats"] = StatsPage(self.ctx)
+        self.pages["achievements"] = AchievementsPage(self.ctx)
         self.pages["gallery"] = GalleryPage(self.ctx)
         self.pages["sync"] = SyncPage(self.ctx)
         self.pages["update"] = UpdatePage(self.ctx)
@@ -55,8 +58,8 @@ class MainWindow(FluentWindow):
             self.addSubInterface(self.pages[key], icon, text)
         self.addSubInterface(self.pages["settings"], FluentIcon.SETTING, "设置",
                              position=NavigationItemPosition.BOTTOM)
-        self._key_order = ["dashboard", "offices", "map", "stats", "gallery", "sync", "update", "settings"]
-        for index, key in enumerate(self._key_order[:8], 1):
+        self._key_order = ["dashboard", "offices", "map", "stats", "achievements", "gallery", "sync", "update", "settings"]
+        for index, key in enumerate(self._key_order[:9], 1):
             shortcut = QShortcut(QKeySequence(f"Ctrl+{index}"), self)
             shortcut.activated.connect(lambda k=key: self.navigate(k))
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)

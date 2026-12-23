@@ -172,8 +172,17 @@ class DashboardPage(QWidget):
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(14)
         self.ach_card = SurfaceCard()
-        self.ach_header = card_title("成就徽章")
-        self.ach_card.body.addWidget(self.ach_header)
+        ach_head = QHBoxLayout()
+        ach_head.addWidget(card_title("成就徽章"))
+        ach_head.addStretch(1)
+        all_btn = PushButton("成就中心")
+        all_btn.clicked.connect(lambda: ctx.navigate("achievements"))
+        ach_head.addWidget(all_btn)
+        self.ach_card.body.addLayout(ach_head)
+        self.ach_level = StrongBodyLabel("—")
+        self.ach_card.body.addWidget(self.ach_level)
+        self.ach_level_bar = MiniBar(0)
+        self.ach_card.body.addWidget(self.ach_level_bar)
         self.ach_sub = CaptionLabel("")
         self.ach_card.body.addWidget(self.ach_sub)
         self.ach_flow_container = QWidget()
@@ -273,24 +282,40 @@ class DashboardPage(QWidget):
             item = self.ach_flow.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        summary = stats.get("achievement_summary") or {}
         achievements = stats["achievements"]
-        unlocked = sum(1 for a in achievements if a["unlocked"])
-        self.ach_sub.setText(f"已解锁 {unlocked} / {len(achievements)} · 继续出发，点亮更多邮局")
+        unlocked_count = sum(1 for a in achievements if a["unlocked"])
+        level = summary.get("level") or {}
+        self.ach_level.setText(
+            f"Lv.{level.get('level', 1)} {level.get('title', '初来乍到')} · {summary.get('points', 0)} 积分"
+        )
+        self.ach_level_bar.set_value(level.get("progress", 0))
+        self.ach_sub.setText(
+            f"已解锁 {unlocked_count} / {len(achievements)} 项（{summary.get('completion', 0):.1f}%）· 继续出发，点亮更多邮局"
+        )
         from . import theme
         pal = theme.palette()
-        for ach in achievements:
-            badge = SurfaceCard(radius=12, padding=10, tone="primary_soft" if ach["unlocked"] else "surface_alt")
-            badge.setFixedWidth(176)
+        unlocked_items = [a for a in achievements if a["unlocked"]][:4]
+        upcoming = summary.get("upcoming") or []
+        highlight = unlocked_items + [a for a in upcoming if a["key"] not in {u["key"] for u in unlocked_items}][:4]
+        tier_tones = {1: "surface_alt", 2: "blue_soft", 3: "amber_soft", 4: "accent_soft", 5: "red_soft"}
+        for ach in highlight[:8]:
+            unlocked = ach["unlocked"] if "unlocked" in ach else False
+            tone = tier_tones.get(ach.get("tier", 1), "primary_soft") if unlocked else "surface_alt"
+            badge = SurfaceCard(radius=12, padding=10, tone=tone)
+            badge.setFixedWidth(188)
             badge.body.setSpacing(2)
-            title = StrongBodyLabel(("★ " if ach["unlocked"] else "○ ") + ach["title"])
-            if not ach["unlocked"]:
+            title = StrongBodyLabel(f"{ach.get('icon', '★')} {ach['title']}")
+            if not unlocked:
                 title.setStyleSheet(f"color: {pal['subtext']};")
             badge.body.addWidget(title)
+            tier_text = f"{ach.get('tier_label', '铜')} · {ach.get('points', 10)}分 · {'已达成' if unlocked else '进行中'}"
+            badge.body.addWidget(CaptionLabel(tier_text))
             desc = CaptionLabel(ach["desc"])
             desc.setWordWrap(True)
             badge.body.addWidget(desc)
-            progress = CaptionLabel(f"{min(ach['current'], ach['target'])} / {ach['target']}"
-                                    + (" 已达成" if ach["unlocked"] else ""))
+            unit = ach.get("unit", "")
+            progress = CaptionLabel(f"{ach['current']} / {ach['target']}{unit}")
             badge.body.addWidget(progress)
             self.ach_flow.addWidget(badge)
 

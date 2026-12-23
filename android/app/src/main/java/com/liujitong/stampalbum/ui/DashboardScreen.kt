@@ -54,6 +54,7 @@ fun DashboardScreen(
     onOpenUpdate: () -> Unit,
     onOpenStats: () -> Unit,
     onOpenGallery: () -> Unit,
+    onOpenAchievements: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var data by remember { mutableStateOf<DashboardData?>(null) }
@@ -155,8 +156,41 @@ fun DashboardScreen(
                 }
             }
 
+            // 等级总览
+            d.achievementSummary?.let { summary ->
+                val lv = summary.level
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Lv.${lv.level} ${lv.title}", fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                Text("${summary.points} / ${summary.maxPoints} 积分 · 成就 ${summary.unlocked}/${summary.total}",
+                                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f))
+                            }
+                            Text("连续 ${d.streakCurrent} 天", fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer)
+                        }
+                        LinearProgressIndicator(
+                            progress = { lv.progress },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)),
+                        )
+                        Text(
+                            if (lv.level >= 6) "已达到最高等级" else "距离「${lv.nextTitle}」还需 ${maxOf(0, lv.nextPoints - summary.points)} 积分",
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                        )
+                    }
+                }
+            }
+
             SectionTitle("成就徽章", "${d.achievements.count { it.unlocked }} / ${d.achievements.size} 已解锁")
-            d.achievements.chunked(3).forEach { rowItems ->
+            FilledTonalButton(onClick = onOpenAchievements, modifier = Modifier.fillMaxWidth()) {
+                Text("查看全部成就与等级详情")
+            }
+            val highlight = (d.achievements.filter { it.unlocked }.take(3) +
+                (d.achievementSummary?.upcoming ?: emptyList()).filter { u -> d.achievements.none { it.unlocked && it.key == u.key } }.take(3))
+                .distinctBy { it.key }
+            highlight.chunked(3).forEach { rowItems ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     rowItems.forEach { item ->
                         val unlocked = item.unlocked
@@ -172,8 +206,16 @@ fun DashboardScreen(
                                 Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                                     color = if (unlocked) MaterialTheme.colorScheme.onPrimaryContainer
                                     else MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(item.description, fontSize = 10.sp, maxLines = 2,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("${item.tierLabel} · ${item.points}分 · ${if (unlocked) "已达成" else "进行中"}",
+                                    fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (!(item.secret && !unlocked)) {
+                                    Text(item.description, fontSize = 10.sp, maxLines = 2,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${item.current.toInt()}/${item.target}${item.unit}", fontSize = 9.sp,
+                                        color = MaterialTheme.colorScheme.primary)
+                                } else {
+                                    Text("隐藏成就", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }

@@ -1,4 +1,4 @@
-# 构建、签名与发布（v3.0.0）
+# 构建、签名与发布（v3.1.0）
 
 ## 本机签名材料（严禁提交，均在 .gitignore 中）
 
@@ -10,8 +10,8 @@
 
 ## 版本号
 
-- PC：`pc/app/config.py` → `APP_VERSION = "3.0.0"`，`SYNC_FORMAT_VERSION = 2`
-- Android：`android/app/build.gradle.kts` → `versionCode = 3`，`versionName = "3.0.0"`
+- PC：`pc/app/config.py` → `APP_VERSION = "3.1.0"`，`SYNC_FORMAT_VERSION = 2`
+- Android：`android/app/build.gradle.kts` → `versionCode = 4`，`versionName = "3.1.0"`
 
 ## 构建
 
@@ -44,11 +44,11 @@ PC（必须禁用 pytest 第三方插件自动加载）：
 
 Android：
 
-    gradle testDebugUnitTest    # 8 项 JVM 单测
+    gradle testDebugUnitTest    # 11 项 JVM 单测（GeoMath 8 + AchievementEngine 3）
 
 ## 发布
 
-- 版本：3.0.0，标签 `v3.0.0`。
-- Release 资产：`StampAlbum-3.0.0-PC.exe`、`StampAlbum-3.0.0-Android.apk`、`SHA256SUMS.txt`。
+- 版本：3.1.0，标签 `v3.1.0`。
+- Release 资产：`StampAlbum-3.1.0-PC.exe`、`StampAlbum-3.1.0-Android.apk`、`StampAlbum-3.1.0-Android-debug.apk`、`SHA256SUMS.txt`。
 - 远程仓库：`origin` 为 GitHub（SSH），`gitee` 为 https://gitee.com/liujitong/StampAlbum.git（HTTPS）。
 - 数据库、备份、同步包、keystore、pfx、令牌不得上传。

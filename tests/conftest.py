@@ -10,11 +10,12 @@ from pathlib import Path
 
 import pytest
 
-# 测试隔离：把 APPDATA / LOCALAPPDATA 指向临时目录，避免测试写入用户真实的
-# 设置文件（settings.json 的 db_path/window_geometry）或备份目录。
+# 测试隔离：把 APPDATA / LOCALAPPDATA / STAMPALBUM_HOME 指向临时目录，避免测试写入
+# 用户真实的设置文件、瓦片缓存或备份目录（v3.1 起配置只落在程序目录 home_root）。
 _TEST_HOME = tempfile.mkdtemp(prefix="stampalbum_tests_")
 os.environ["APPDATA"] = _TEST_HOME
 os.environ["LOCALAPPDATA"] = _TEST_HOME
+os.environ["STAMPALBUM_HOME"] = tempfile.mkdtemp(prefix="stampalbum_home_")
 
 ROOT = Path(__file__).resolve().parents[1]
 PC_DIR = ROOT / "pc"

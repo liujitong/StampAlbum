@@ -37,6 +37,7 @@ import com.liujitong.stampalbum.data.StampDb
 import com.liujitong.stampalbum.data.SyncManager
 import com.liujitong.stampalbum.data.UpdateManager
 import com.liujitong.stampalbum.data.UpdateScheduler
+import com.liujitong.stampalbum.ui.AchievementsScreen
 import com.liujitong.stampalbum.ui.DashboardScreen
 import com.liujitong.stampalbum.ui.GalleryScreen
 import com.liujitong.stampalbum.ui.MapScreen
@@ -120,6 +121,7 @@ private fun StampAlbumApp(
         BackHandler { sub = "" }
         when (sub) {
             "stats" -> StatsScreen(repo, version)
+            "achievements" -> AchievementsScreen(repo, version, onBack = { sub = "" })
             "gallery" -> GalleryScreen(repo, version)
             else -> UpdateScreen(repo, onBack = { sub = "" }, onChanged = onChanged)
         }
@@ -168,6 +170,7 @@ private fun StampAlbumApp(
                     onOpenUpdate = { sub = "update" },
                     onOpenStats = { sub = "stats" },
                     onOpenGallery = { sub = "gallery" },
+                    onOpenAchievements = { sub = "achievements" },
                 )
                 1 -> OfficesScreen(
                     repo, version, onOpen = { detailId = it }, onChanged = onChanged,

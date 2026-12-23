@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "邮戳集邮册"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 SYNC_FORMAT_VERSION = 2
 
 
@@ -16,6 +16,19 @@ def app_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
+
+
+def home_root() -> Path:
+    """所有配置/缓存/备份的唯一根目录。
+
+    - 打包运行：exe 所在目录（绿色便携，不在 APPDATA/LOCALAPPDATA 留任何文件）
+    - 源码运行：仓库根（测试通过 STAMPALBUM_HOME 指向临时目录隔离）
+    - 可用环境变量 STAMPALBUM_HOME 显式覆盖。
+    """
+    override = os.environ.get("STAMPALBUM_HOME", "").strip()
+    root = Path(override).expanduser() if override else app_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def resource_path(name: str) -> Path:
@@ -54,23 +67,25 @@ def default_db_path() -> Path:
 
 
 def settings_path() -> Path:
-    base = Path(os.environ.get("APPDATA") or (Path.home() / ".config"))
-    folder = base / "StampAlbum"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder / "settings.json"
+    """设置文件只保存在程序目录（home_root），不再写入 APPDATA。"""
+    return home_root() / "settings.json"
 
 
 def cache_root() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or (Path.home() / ".cache"))
-    folder = base / "StampAlbum" / "cache"
+    """缓存（地图瓦片等）只保存在程序目录下的 cache/。"""
+    folder = home_root() / "cache"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
 def backups_dir() -> Path:
-    folder = app_root() / "backups"
+    folder = home_root() / "backups"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def log_path() -> Path:
+    return home_root() / "error.log"
 
 
 DEFAULT_SETTINGS = {

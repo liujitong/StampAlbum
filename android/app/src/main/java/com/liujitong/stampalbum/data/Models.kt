@@ -116,6 +116,115 @@ data class Achievement(
     val description: String,
     val unlocked: Boolean,
     val icon: String,
+    val category: String = "",
+    val categoryLabel: String = "",
+    val tier: Int = 1,
+    val tierLabel: String = "铜",
+    val points: Int = 10,
+    val current: Double = 0.0,
+    val target: Int = 1,
+    val unit: String = "",
+    val progress: Float = 0f,
+    val secret: Boolean = false,
+)
+
+data class AchievementCategory(
+    val key: String,
+    val label: String,
+    val icon: String,
+    val total: Int,
+    val unlocked: Int,
+    val points: Int,
+    val maxPoints: Int,
+)
+
+data class AchievementTier(val tier: Int, val label: String, val total: Int, val unlocked: Int)
+
+data class AchievementLevel(
+    val level: Int,
+    val title: String,
+    val points: Int,
+    val threshold: Int,
+    val nextPoints: Int,
+    val nextTitle: String,
+    val progress: Float,
+)
+
+data class AchievementSummary(
+    val items: List<Achievement>,
+    val total: Int,
+    val unlocked: Int,
+    val points: Int,
+    val maxPoints: Int,
+    val completion: Double,
+    val level: AchievementLevel,
+    val categories: List<AchievementCategory>,
+    val tiers: List<AchievementTier>,
+    val upcoming: List<Achievement>,
+)
+
+data class AchievementMetrics(
+    val offices: Int = 0,
+    val riDone: Int = 0,
+    val jingDone: Int = 0,
+    val completed: Int = 0,
+    val partial: Int = 0,
+    val totalCollected: Int = 0,
+    val rate: Double = 0.0,
+    val provinceLit: Int = 0,
+    val provinceClear: Int = 0,
+    val provinceMaxCollected: Int = 0,
+    val cities: Int = 0,
+    val counties: Int = 0,
+    val cityMaxCollected: Int = 0,
+    val located: Int = 0,
+    val favorites: Int = 0,
+    val images: Int = 0,
+    val notes: Int = 0,
+    val jingNotes: Int = 0,
+    val triple: Int = 0,
+    val activeDays: Int = 0,
+    val nightEvents: Int = 0,
+    val yearsActive: Int = 0,
+    val backupLogs: Int = 0,
+    val syncLogs: Int = 0,
+    val streakLongest: Int = 0,
+    val streakCurrent: Int = 0,
+)
+
+data class MonthActivity(val label: String, val days: Int, val events: Int)
+data class DayActivity(val date: String, val count: Int)
+data class CityRank(val province: String?, val city: String, val collected: Int, val total: Int)
+data class ProvinceBucket(val label: String, val count: Int)
+
+data class Coverage(
+    val provincesTotal: Int,
+    val provincesLit: Int,
+    val provincesCleared: Int,
+    val citiesTotal: Int,
+    val citiesCollected: Int,
+    val countiesTotal: Int,
+    val countiesCollected: Int,
+    val located: Int,
+    val offices: Int,
+    val notes: Int,
+    val favorites: Int,
+)
+
+data class StatsOverview(
+    val completion: CompletionData,
+    val postmark: PostmarkCounts,
+    val provinces: List<ProvinceProgress>,
+    val topCities: List<CityRank>,
+    val provinceBuckets: List<ProvinceBucket>,
+    val months: List<MonthActivity>,
+    val heatmap: List<DayActivity>,
+    val streakCurrent: Int,
+    val streakLongest: Int,
+    val activeDays: Int,
+    val eventsTotal: Int,
+    val achievements: AchievementSummary,
+    val coverage: Coverage,
 )
 
 data class LogEntry(
@@ -134,6 +243,9 @@ data class DashboardData(
     val logs: List<LogEntry>,
     val favorites: Int,
     val located: Int,
+    val achievementSummary: AchievementSummary? = null,
+    val streakCurrent: Int = 0,
+    val activeDays: Int = 0,
 )
 
 data class GeoPoint(

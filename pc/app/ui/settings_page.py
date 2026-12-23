@@ -17,7 +17,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, LineE
                             PushButton, StrongBodyLabel)
 
 from .. import backup, official, repo
-from ..config import APP_NAME, APP_VERSION
+from ..config import APP_NAME, APP_VERSION, home_root
 from ..context import AppContext
 from ..db import get_meta
 from . import theme, widgets
@@ -155,6 +155,18 @@ class SettingsPage(QWidget):
         copy_btn.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.ctx.db_path))
         path_row.addWidget(copy_btn)
         data_card.body.addLayout(path_row)
+        config_row = QHBoxLayout()
+        config_row.addWidget(CaptionLabel("配置/缓存/备份"))
+        config_label = BodyLabel(str(home_root()))
+        config_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        config_row.addWidget(config_label, 1)
+        config_copy = PushButton(FluentIcon.COPY, "复制路径")
+        config_copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(str(home_root())))
+        config_row.addWidget(config_copy)
+        data_card.body.addLayout(config_row)
+        config_hint = CaptionLabel("所有设置、瓦片缓存、日志与备份只保存在程序所在目录，不写入系统 APPDATA，卸载/迁移时整目录拷贝即可。")
+        config_hint.setWordWrap(True)
+        data_card.body.addWidget(config_hint)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         for text, icon, handler in (
@@ -197,7 +209,7 @@ class SettingsPage(QWidget):
         form.addRow("应用", BodyLabel(f"{APP_NAME} {APP_VERSION}"))
         form.addRow("设备", BodyLabel(f"{ctx.device_name()} · {ctx.device_id()[:8]}"))
         form.addRow("数据来源", BodyLabel("中国邮政官网网点接口（仅作个人集邮记录）、高德公开瓦片、阿里 DataV 行政区划中心点"))
-        form.addRow("版本说明", CaptionLabel("v3.0：现代界面、统一同步页、官网全量并发更新与月度计划、邮戳地图、收藏/成就/备份体检"))
+        form.addRow("版本说明", CaptionLabel("v3.1：成就中心（七大类五档位·积分等级）、统计可视化中心（环形图/热力图/月度趋势/排行）、配置与缓存仅保存于程序目录；延续 v3.0 现代界面、统一同步页、官网全量并发更新与月度计划、邮戳地图、收藏与备份体检"))
         about_card.body.addLayout(form)
         layout.addWidget(about_card)
         layout.addStretch(1)

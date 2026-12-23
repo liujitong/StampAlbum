@@ -1,12 +1,21 @@
-# 邮戳集邮册（StampAlbum）v3.0
+# 邮戳集邮册（StampAlbum）v3.1
 
-集邮网点与跑戳记录管理系统第三版：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致；新增工作台、官网更新中心、邮戳地图、统一数据同步页（同步包 + 局域网直传）与备份体检。
+集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致；v3.0 带来工作台、官网更新中心、邮戳地图、统一数据同步页（同步包 + 局域网直传）与备份体检，v3.1 进一步补齐体系化成就中心、统计可视化与“配置只落程序目录”。
 
 - **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
 - **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
 - **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / SyncLog，旧库自动升级到 schema v3
 - **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图），双端互通
 - **地图**：高德免 Key 瓦片底图 + 内置全国 34 省 / 369 市 / 2840 区县离线定位，零配置可用
+
+## v3.1 亮点（详见 [docs/v3.1-changelog.md](docs/v3.1-changelog.md) 与 [docs/achievements-research.md](docs/achievements-research.md)）
+
+| 需求 | 落地 |
+| --- | --- |
+| 全面成就系统 | 92 项成就、七大分类、五档位（铜→传说）、积分与六级称号、隐藏彩蛋、终极荣耀；PC/安卓同一套 key/阈值/积分；PC 新增「成就中心」页，安卓新增成就中心 + 工作台等级卡 |
+| 统计可视化 | 完成度环形图、近 182 天活跃热力图、连续打卡、近 12 个月活跃趋势、省份完成率/城市收集排行、覆盖率与成就概览；双端一致，保留明细表与 CSV 导出 |
+| 配置只落程序目录 | PC 的 `settings.json`/`cache/`/`backups/`/`error.log` 全部位于 exe 所在目录，不写 `%APPDATA%`/`%LOCALAPPDATA%`；已清理旧遗留 |
+| 测试与发布 | PC pytest 49 项、安卓 JVM 单测 11 项通过；安卓 debug/release APK、PC 单文件 exe、SHA256 校验与 Gitee Release |
 
 ## v3.0 亮点
 
