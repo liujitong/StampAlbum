@@ -63,9 +63,14 @@ data class GalleryImage(
     val sitename: String?,
     val bitmap: Bitmap?,
     val name: String? = null,
+    val suffix: String? = null,
 ) {
     val region: String
         get() = listOfNotNull(province, city, county).filter { it.isNotBlank() }.joinToString(" ")
+
+    /** 统一三行戳卡文案：戳卡名称 / 网点全称 / 省·市·县。 */
+    val caption: StampCaption
+        get() = StampCaption.from(name, sitename, province, city, county, suffix)
 }
 
 data class CompletionRow(

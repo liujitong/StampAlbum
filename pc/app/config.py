@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "邮戳集邮册"
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 SYNC_FORMAT_VERSION = 2
 
 

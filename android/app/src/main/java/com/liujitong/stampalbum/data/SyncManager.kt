@@ -200,7 +200,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "3.2.1")
+                put("app_version", "3.2.2")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")

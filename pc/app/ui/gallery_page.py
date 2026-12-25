@@ -4,10 +4,11 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget)
-from qfluentwidgets import (CaptionLabel, FluentIcon, FlowLayout, PrimaryPushButton, PushButton,
+from qfluentwidgets import (BodyLabel, CaptionLabel, FluentIcon, FlowLayout, PrimaryPushButton, PushButton,
                             SearchLineEdit, StrongBodyLabel, TransparentToolButton)
 
-from .. import repo
+from .. import captions, repo
+from ..captions import StampCaption
 from ..context import AppContext
 from . import theme
 from .dialogs import ImageViewerDialog
@@ -15,33 +16,67 @@ from .widgets import PageHeader, SurfaceCard, card_title
 
 
 class GalleryCard(QFrame):
+    """戳卡卡片：固定三行文案（戳卡名称 / 网点全称 / 省·市·县），按宽度自动换行。"""
     clicked = Signal(int)
+    CARD_WIDTH = 224
+    INNER_WIDTH = 200
+    THUMB_HEIGHT = 172
 
-    def __init__(self, data: bytes, title: str, subtitle: str, parent=None):
+    def __init__(self, data: bytes, caption: StampCaption, parent=None):
         super().__init__(parent)
-        self.setFixedSize(196, 228)
+        if not isinstance(caption, StampCaption):
+            caption = StampCaption(*caption)
+        self.caption = caption
+        self.setFixedWidth(self.CARD_WIDTH)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         pal = theme.palette()
         self.setStyleSheet(f"GalleryCard{{background:{pal['surface']}; border:1px solid {pal['border']}; border-radius:14px;}}"
                            f"GalleryCard:hover{{border:1px solid {pal['primary']};}}")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(11, 11, 11, 11)
+        layout.setSpacing(0)
         thumb = QLabel()
-        thumb.setFixedSize(176, 162)
+        thumb.setFixedSize(self.INNER_WIDTH, self.THUMB_HEIGHT)
         thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
         thumb.setStyleSheet(f"background: {pal['surface_alt']}; border-radius: 10px;")
         pixmap = QPixmap()
         pixmap.loadFromData(data)
         if not pixmap.isNull():
-            thumb.setPixmap(pixmap.scaled(176, 162, Qt.AspectRatioMode.KeepAspectRatio,
+            thumb.setPixmap(pixmap.scaled(self.INNER_WIDTH, self.THUMB_HEIGHT,
+                                          Qt.AspectRatioMode.KeepAspectRatio,
                                           Qt.TransformationMode.SmoothTransformation))
         layout.addWidget(thumb)
-        name_label = StrongBodyLabel(title)
-        name_label.setWordWrap(False)
-        name_label.setToolTip(title)
-        layout.addWidget(name_label)
-        layout.addWidget(CaptionLabel(subtitle))
+        layout.addSpacing(7)
+        self.name_label = StrongBodyLabel(caption.card_name)
+        self.office_label = BodyLabel(caption.office_name)
+        self.region_label = CaptionLabel(caption.region)
+        for label, text in ((self.name_label, caption.card_name),
+                            (self.office_label, caption.office_name),
+                            (self.region_label, caption.region)):
+            label.setWordWrap(True)
+            label.setFixedWidth(self.INNER_WIDTH)
+            label.setToolTip(text)
+        layout.addWidget(self.name_label)
+        layout.addSpacing(2)
+        layout.addWidget(self.office_label)
+        layout.addSpacing(2)
+        layout.addWidget(self.region_label)
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        """按当前字体与行宽计算每行所需高度，保证三行完整显示（含高 DPI / 大字体）。"""
+        self.ensurePolished()
+        heights: list[int] = []
+        for label in (self.name_label, self.office_label, self.region_label):
+            label.ensurePolished()
+            height = label.heightForWidth(self.INNER_WIDTH)
+            if height <= 0:
+                height = label.sizeHint().height()
+            height = max(height, label.fontMetrics().height()) + 2
+            label.setFixedHeight(height)
+            heights.append(height)
+        total = 11 + self.THUMB_HEIGHT + 7 + heights[0] + 2 + heights[1] + 2 + heights[2] + 11
+        self.setFixedHeight(total)
 
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -125,15 +160,10 @@ class GalleryPage(QWidget):
             rows = repo.gallery_page(conn, self.PAGE, self._offset, self.search_edit.text())
         finally:
             conn.close()
-        palette = theme.palette()
         for row in rows:
             data = bytes(row["img"]) if row["img"] is not None else b""
-            region = " · ".join(x for x in (row["Province"], row["City"], row["County"]) if x)
-            custom_name = (row["Name"] or "").strip()
-            site = row["Sitename"] or "未命名网点"
-            title = custom_name or site
-            subtitle = f"{site} · {region}" if custom_name and region else (region if not custom_name else site)
-            card = GalleryCard(data, title, subtitle)
+            caption = captions.caption_from_row(row)
+            card = GalleryCard(data, caption)
             card.clicked.connect(lambda _=1, oid=row["post_id"], iid=row["ID"]: self._open_viewer(oid, iid))
             self.flow.addWidget(card)
             self._cards.append(card)
@@ -151,14 +181,19 @@ class GalleryPage(QWidget):
             conn.close()
         payload = []
         start = 0
-        name = office["Sitename"] if office else "网点"
-        for index, row in enumerate(images):
+        for row in images:
             if row["img"] is None:
                 continue
             if row["ID"] == image_id:
                 start = len(payload)
-            label = (row["Name"] or "").strip() or f"戳图 {len(payload) + 1}"
-            payload.append((bytes(row["img"]), f"{name} · {label}"))
+            if office is not None:
+                caption = captions.stamp_caption(
+                    row["Name"], office["Sitename"], office["Province"], office["City"],
+                    office["County"], office["SiteSuffix"] if "SiteSuffix" in office.keys() else "",
+                )
+            else:
+                caption = captions.stamp_caption(row["Name"])
+            payload.append((bytes(row["img"]), caption))
         if payload:
             ImageViewerDialog(payload, start, self).exec()
 

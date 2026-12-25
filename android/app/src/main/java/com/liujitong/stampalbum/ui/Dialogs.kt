@@ -51,6 +51,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.liujitong.stampalbum.data.OfficialApi
 import com.liujitong.stampalbum.data.Repository
+import com.liujitong.stampalbum.data.StampCaption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -246,8 +247,7 @@ fun CompareDialog(
 @Composable
 fun FullImageDialog(
     bitmap: androidx.compose.ui.graphics.ImageBitmap?,
-    title: String,
-    subtitle: String,
+    caption: StampCaption,
     onDismiss: () -> Unit,
 ) {
     var scale by remember { mutableStateOf(1f) }
@@ -275,11 +275,35 @@ fun FullImageDialog(
                         },
                 )
             }
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(title, color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text(subtitle, color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
+            Column(
+                Modifier.fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.50f))
+                    .padding(16.dp),
+            ) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Column(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            caption.cardName,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp,
+                            lineHeight = 21.sp,
+                        )
+                        Text(
+                            caption.officeName,
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                        )
+                        Text(
+                            caption.region,
+                            color = Color.White.copy(alpha = 0.74f),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Outlined.Close, contentDescription = "关闭", tint = Color.White)

@@ -11,7 +11,8 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QHBoxLayout, Q
 from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, PrimaryPushButton,
                             PushButton, StrongBodyLabel, SubtitleLabel, TransparentToolButton)
 
-from .. import regions
+from .. import captions, regions
+from ..captions import StampCaption
 from . import theme, widgets
 
 DIALOG_MARGIN_H = 26
@@ -111,7 +112,7 @@ class AddOfficeDialog(QDialog):
 
 
 class ImageViewerDialog(QDialog):
-    def __init__(self, images: list[tuple[bytes, str]], start_index: int = 0, parent=None):
+    def __init__(self, images: list[tuple[bytes, object]], start_index: int = 0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("戳卡查看")
         self.resize(920, 720)
@@ -123,9 +124,16 @@ class ImageViewerDialog(QDialog):
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(10)
         top = QHBoxLayout()
-        top.setSpacing(4)
+        top.setSpacing(8)
+        self.caption_box = QVBoxLayout()
+        self.caption_box.setSpacing(1)
         self.caption = StrongBodyLabel("")
-        top.addWidget(self.caption, 1)
+        self.office_caption = BodyLabel("")
+        self.region_caption = CaptionLabel("")
+        for label in (self.caption, self.office_caption, self.region_caption):
+            label.setWordWrap(True)
+            self.caption_box.addWidget(label)
+        top.addLayout(self.caption_box, 1)
         for icon, tip, handler in [
             (FluentIcon.ZOOM_OUT, "缩小", lambda: self._change_zoom(0.85)),
             (FluentIcon.ZOOM_IN, "放大", lambda: self._change_zoom(1.18)),
@@ -178,13 +186,34 @@ class ImageViewerDialog(QDialog):
                 Qt.TransformationMode.SmoothTransformation)
         return pixmap
 
+    @staticmethod
+    def _caption_lines(value: object) -> tuple[str, str, str]:
+        """兼容旧版单行标题，同时支持新版三行 StampCaption。"""
+        if isinstance(value, StampCaption):
+            return value.lines
+        if isinstance(value, (tuple, list)):
+            parts = [str(part or "").strip() for part in value]
+            parts += [""] * max(0, 3 - len(parts))
+            return parts[0] or captions.UNNAMED_CARD, parts[1], parts[2]
+        text = str(value or "").strip()
+        return (text or captions.UNNAMED_CARD), "", ""
+
     def _render(self) -> None:
         if not self._images:
             self.caption.setText("暂无图片")
+            self.office_caption.setVisible(False)
+            self.region_caption.setVisible(False)
             self.counter.setText("0 / 0")
             return
-        _, name = self._images[self._index]
-        self.caption.setText(name)
+        _, raw_caption = self._images[self._index]
+        line1, line2, line3 = self._caption_lines(raw_caption)
+        self.caption.setText(line1)
+        self.office_caption.setText(line2)
+        self.office_caption.setVisible(bool(line2))
+        self.region_caption.setText(line3)
+        self.region_caption.setVisible(bool(line3))
+        for label, text in ((self.caption, line1), (self.office_caption, line2), (self.region_caption, line3)):
+            label.setToolTip(text)
         self.counter.setText(f"{self._index + 1} / {len(self._images)}")
         self.prev_btn.setEnabled(self._index > 0)
         self.next_btn.setEnabled(self._index < len(self._images) - 1)
@@ -217,8 +246,8 @@ class ImageViewerDialog(QDialog):
     def _save_as(self) -> None:
         if not self._images:
             return
-        data, name = self._images[self._index]
-        safe = "".join(ch for ch in (name or "stamp") if ch not in '\\/:*?"<>|').strip()[:60] or "stamp"
+        data, raw_caption = self._images[self._index]
+        safe = captions.caption_filename(raw_caption)
         path, _ = QFileDialog.getSaveFileName(self, "保存图片", f"{safe}.png", "图片 (*.jpg *.png)")
         if path:
             Path(path).write_bytes(data)

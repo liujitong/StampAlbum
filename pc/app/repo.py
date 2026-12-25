@@ -408,7 +408,7 @@ def gallery_count(conn: sqlite3.Connection, search: str = "") -> int:
 
 
 def gallery_page(conn: sqlite3.Connection, limit: int, offset: int, search: str = "") -> list[sqlite3.Row]:
-    sql = '''SELECT i."ID", i."img", i."Name", p."ID" AS post_id, p."Province", p."City", p."County", p."Sitename"
+    sql = '''SELECT i."ID", i."img", i."Name", p."ID" AS post_id, p."Province", p."City", p."County", p."Sitename", p."SiteSuffix"
            FROM "Image" i
            JOIN "PostOfficeInformation" p ON i."PostOfficeID" = p."ID"
            WHERE p."DeletedAt" IS NULL AND i."DeletedAt" IS NULL AND i."img" IS NOT NULL'''

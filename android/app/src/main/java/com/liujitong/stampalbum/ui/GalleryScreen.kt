@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -38,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liujitong.stampalbum.data.GalleryImage
@@ -145,8 +145,7 @@ fun GalleryScreen(repo: Repository, version: Int) {
     viewer?.let { (image, bitmap) ->
         FullImageDialog(
             bitmap = bitmap,
-            title = image.name?.takeIf { it.isNotBlank() } ?: image.sitename ?: "戳卡图片",
-            subtitle = listOfNotNull(image.sitename, image.region).filter { it.isNotBlank() }.joinToString(" · "),
+            caption = image.caption,
             onDismiss = { viewer = null },
         )
     }
@@ -154,6 +153,7 @@ fun GalleryScreen(repo: Repository, version: Int) {
 
 @Composable
 private fun GalleryCard(image: GalleryImage, bitmap: androidx.compose.ui.graphics.ImageBitmap?, onClick: () -> Unit) {
+    val caption = image.caption
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column {
             Box(Modifier.fillMaxWidth().height(160.dp).background(MaterialTheme.colorScheme.surface),
@@ -165,17 +165,23 @@ private fun GalleryCard(image: GalleryImage, bitmap: androidx.compose.ui.graphic
                     Text("图片加载失败", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Column(Modifier.height(58.dp).padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            // 固定三行：戳卡名称 / 网点全称 / 省·市·县。不设 maxLines、不省略，
+            // 任何长度都按卡片可用宽度换行，卡片高度随内容自适应。
+            Column(
+                Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
-                    image.name?.takeIf { it.isNotBlank() } ?: (image.sitename ?: "未命名图片"),
-                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    caption.cardName,
+                    fontSize = 13.sp, fontWeight = FontWeight.SemiBold, softWrap = true,
                 )
                 Text(
-                    listOfNotNull(image.sitename?.takeIf { it.isNotBlank() }, image.region.takeIf { it.isNotBlank() })
-                        .joinToString(" · ").ifBlank { "-" },
-                    fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    caption.officeName,
+                    fontSize = 12.sp, softWrap = true,
+                )
+                Text(
+                    caption.region,
+                    fontSize = 11.sp, softWrap = true,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

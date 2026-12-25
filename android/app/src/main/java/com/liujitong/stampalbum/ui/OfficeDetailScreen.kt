@@ -74,6 +74,7 @@ import com.liujitong.stampalbum.data.Postmark
 import com.liujitong.stampalbum.data.Repository
 import com.liujitong.stampalbum.data.Scenes
 import com.liujitong.stampalbum.data.Schedule
+import com.liujitong.stampalbum.data.StampCaption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -94,7 +95,7 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
     var deleteImageId by remember { mutableStateOf<Long?>(null) }
     var renameImageId by remember { mutableStateOf<Long?>(null) }
     var renameText by remember { mutableStateOf("") }
-    var viewer by remember { mutableStateOf<Pair<ByteArray, String>?>(null) }
+    var viewer by remember { mutableStateOf<Pair<ByteArray, StampCaption>?>(null) }
     var diffs by remember { mutableStateOf<List<FieldDiff>?>(null) }
     var askSuspect by remember { mutableStateOf(false) }
     var officialValues by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -442,14 +443,20 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             images.forEach { image ->
-                                val displayName = image.name?.takeIf { it.isNotBlank() } ?: "未命名图片 #${image.id}"
-                                Column(Modifier.width(104.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val caption = StampCaption.from(
+                                    image.name, office?.sitename, office?.province,
+                                    office?.city, office?.county, office?.suffix,
+                                )
+                                Column(
+                                    Modifier.width(104.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
                                     Box(Modifier.size(104.dp)) {
                                         val bitmap = rememberImage(image.bytes, 320)
                                         Box(
                                             Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp))
                                                 .background(MaterialTheme.colorScheme.surface)
-                                                .clickable { viewer = image.bytes to displayName },
+                                                .clickable { viewer = image.bytes to caption },
                                         ) {
                                             if (bitmap != null) {
                                                 Image(bitmap, null, contentScale = ContentScale.Fit,
@@ -481,11 +488,24 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
                                             }
                                         }
                                     }
+                                    // 三行展示：戳卡名称 / 网点全称 / 省·市·县，不省略，换行完整显示。
                                     Text(
-                                        displayName,
+                                        caption.cardName,
                                         fontSize = 11.sp,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Text(
+                                        caption.officeName,
+                                        fontSize = 10.sp,
+                                        textAlign = TextAlign.Center,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Text(
+                                        caption.region,
+                                        fontSize = 10.sp,
                                         textAlign = TextAlign.Center,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.fillMaxWidth(),
@@ -580,8 +600,8 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
             dismissButton = { TextButton(onClick = { renameImageId = null }) { Text("取消") } },
         )
     }
-    viewer?.let { (bytes, title) ->
-        FullImageDialog(rememberImage(bytes, 2200), title, office?.region.orEmpty(), { viewer = null })
+    viewer?.let { (bytes, caption) ->
+        FullImageDialog(rememberImage(bytes, 2200), caption, { viewer = null })
     }
     if (askSuspect) {
         AlertDialog(

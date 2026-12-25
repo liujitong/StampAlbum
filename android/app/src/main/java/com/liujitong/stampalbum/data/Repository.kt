@@ -456,7 +456,7 @@ class Repository(private val helper: StampDb) {
         args.add(limit.toString()); args.add(offset.toString())
         db.rawQuery(
             """
-            SELECT i.ID, p.ID, p.Province, p.City, p.County, p.Sitename, i.Name
+            SELECT i.ID, p.ID, p.Province, p.City, p.County, p.Sitename, i.Name, p.SiteSuffix
             FROM Image i JOIN PostOfficeInformation p ON i.PostOfficeID=p.ID
             LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND pm.DeletedAt IS NULL
             WHERE p.DeletedAt IS NULL AND i.DeletedAt IS NULL AND i.img IS NOT NULL$extra
@@ -464,7 +464,14 @@ class Repository(private val helper: StampDb) {
             """.trimIndent(), args.toTypedArray()
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(GalleryImage(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), null, c.getString(6)))
+                list.add(
+                    GalleryImage(
+                        id = c.getLong(0), officeId = c.getLong(1),
+                        province = c.getString(2), city = c.getString(3), county = c.getString(4),
+                        sitename = c.getString(5), bitmap = null, name = c.getString(6),
+                        suffix = c.getString(7),
+                    )
+                )
             }
         }
         return list

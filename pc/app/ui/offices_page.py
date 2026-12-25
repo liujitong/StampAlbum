@@ -15,7 +15,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentI
                             PrimaryPushButton, PushButton, SearchLineEdit, StrongBodyLabel,
                             SwitchButton, TransparentToolButton)
 
-from .. import backup, repo, schedule, scenes
+from .. import backup, captions, repo, schedule, scenes
 from ..context import AppContext
 from . import theme, widgets
 from .dialogs import AddOfficeDialog, ImageViewerDialog
@@ -263,6 +263,7 @@ class OfficesPage(QWidget):
         self.current_id: int | None = None
         self._rows: list = []
         self._images: list[dict] = []
+        self._current_office = None
         self._loading = False
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -616,10 +617,23 @@ class OfficesPage(QWidget):
             conn.close()
         if not office:
             self.current_id = None
+            self._current_office = None
+            self._images = []
             self._build_detail_empty()
             return
-        self._images = [{"id": row["ID"], "data": bytes(row["img"]), "name": row["Name"] or ""}
-                        for row in images if row["img"] is not None]
+        self._current_office = office
+        self._images = [
+            {
+                "id": row["ID"],
+                "data": bytes(row["img"]),
+                "name": row["Name"] or "",
+                "caption": captions.stamp_caption(
+                    row["Name"], office["Sitename"], office["Province"], office["City"],
+                    office["County"], office["SiteSuffix"] if "SiteSuffix" in office.keys() else "",
+                ),
+            }
+            for row in images if row["img"] is not None
+        ]
         self._clear_detail()
         pal = theme.palette()
         ri, jing = office["Status_ri"] or 0, office["Status_jing"] or 0
@@ -739,8 +753,7 @@ class OfficesPage(QWidget):
             grid.setHorizontalSpacing(8)
             grid.setVerticalSpacing(8)
             for idx, entry in enumerate(self._images):
-                image_id, data = entry["id"], entry["data"]
-                display_name = entry["name"] or f"戳图 {idx + 1}"
+                image_id, data, caption = entry["id"], entry["data"], entry["caption"]
                 tile = QFrame()
                 tile.setObjectName("ImageTile")
                 tile.setStyleSheet(
@@ -748,7 +761,7 @@ class OfficesPage(QWidget):
                 )
                 tile_layout = QHBoxLayout(tile)
                 tile_layout.setContentsMargins(7, 7, 7, 7)
-                tile_layout.setSpacing(7)
+                tile_layout.setSpacing(8)
                 pixmap = QPixmap()
                 pixmap.loadFromData(data)
                 thumb = ClickableLabel()
@@ -758,35 +771,43 @@ class OfficesPage(QWidget):
                 if not pixmap.isNull():
                     thumb.setPixmap(pixmap.scaled(54, 54, Qt.AspectRatioMode.KeepAspectRatio,
                                                   Qt.TransformationMode.SmoothTransformation))
-                thumb.setToolTip(f"{display_name} · 点击查看大图 · 右键删除")
+                thumb.setToolTip(f"{caption.card_name}\n{caption.office_name}\n{caption.region}\n点击查看大图 · 右键删除")
                 thumb.clicked.connect(lambda i=idx: self._open_viewer(i))
                 thumb.rightClicked.connect(lambda i=image_id: self._delete_image(i))
-                tile_layout.addWidget(thumb)
+                tile_layout.addWidget(thumb, 0, Qt.AlignmentFlag.AlignTop)
                 info = QVBoxLayout()
-                info.setSpacing(4)
-                name_lbl = BodyLabel(display_name)
+                info.setSpacing(2)
+                name_lbl = BodyLabel(caption.card_name)
                 name_lbl.setWordWrap(True)
-                name_lbl.setMaximumWidth(100)
-                name_lbl.setToolTip(display_name)
+                name_lbl.setToolTip(caption.card_name)
                 font = name_lbl.font()
                 font.setBold(True)
                 name_lbl.setFont(font)
+                office_lbl = CaptionLabel(caption.office_name)
+                office_lbl.setWordWrap(True)
+                office_lbl.setToolTip(caption.office_name)
+                region_lbl = CaptionLabel(caption.region)
+                region_lbl.setWordWrap(True)
+                region_lbl.setToolTip(caption.region)
                 info.addWidget(name_lbl)
+                info.addWidget(office_lbl)
+                info.addWidget(region_lbl)
                 btn_row = QHBoxLayout()
                 btn_row.setSpacing(4)
                 rename_btn = PushButton("改名")
                 rename_btn.setFixedHeight(26)
                 rename_btn.setToolTip("修改这张图片的显示名称，例如：日戳 / 风景")
-                rename_btn.clicked.connect(lambda _=False, i=image_id, nm=display_name: self._rename_image(i, nm))
+                rename_btn.clicked.connect(lambda _=False, i=image_id, nm=entry["name"]: self._rename_image(i, nm))
                 del_btn = PushButton("删除")
                 del_btn.setFixedHeight(26)
                 del_btn.clicked.connect(lambda _=False, i=image_id: self._delete_image(i))
                 btn_row.addWidget(rename_btn)
                 btn_row.addWidget(del_btn)
                 btn_row.addStretch(1)
+                info.addSpacing(2)
                 info.addLayout(btn_row)
                 tile_layout.addLayout(info, 1)
-                grid.addWidget(tile, idx // 2, idx % 2)
+                grid.addWidget(tile, idx, 0)
             img_card.body.addLayout(grid)
         self.detail_layout.addWidget(img_card)
         self.detail_layout.addStretch(1)
@@ -887,8 +908,7 @@ class OfficesPage(QWidget):
     def _open_viewer(self, index: int) -> None:
         if not self._images:
             return
-        payload = [(entry["data"], f"{self._rows_name()} · {entry['name'] or f'戳图 {i + 1}'}")
-                   for i, entry in enumerate(self._images)]
+        payload = [(entry["data"], entry["caption"]) for entry in self._images]
         dialog = ImageViewerDialog(payload, index, self)
         dialog.exec()
 
