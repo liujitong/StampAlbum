@@ -39,6 +39,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liujitong.stampalbum.data.DashboardData
@@ -195,24 +197,29 @@ fun DashboardScreen(
                     rowItems.forEach { item ->
                         val unlocked = item.unlocked
                         Card(
-                            Modifier.weight(1f),
+                            Modifier.weight(1f).height(136.dp),
                             colors = CardDefaults.cardColors(
                                 containerColor = if (unlocked) MaterialTheme.colorScheme.primaryContainer
                                 else MaterialTheme.colorScheme.surfaceContainerHigh
                             ),
                         ) {
-                            Column(Modifier.fillMaxWidth().padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(item.icon, fontSize = 24.sp)
-                                Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            Column(Modifier.fillMaxWidth().height(136.dp).padding(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(item.icon, fontSize = 22.sp)
+                                Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
                                     color = if (unlocked) MaterialTheme.colorScheme.onPrimaryContainer
                                     else MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text("${item.tierLabel} · ${item.points}分 · ${if (unlocked) "已达成" else "进行中"}",
-                                    fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    fontSize = 9.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.weight(1f))
                                 if (!(item.secret && !unlocked)) {
-                                    Text(item.description, fontSize = 10.sp, maxLines = 2,
+                                    Text(item.description, fontSize = 10.sp, maxLines = 2, minLines = 2,
+                                        overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text("${item.current.toInt()}/${item.target}${item.unit}", fontSize = 9.sp,
-                                        color = MaterialTheme.colorScheme.primary)
+                                        maxLines = 1, color = MaterialTheme.colorScheme.primary)
                                 } else {
                                     Text("隐藏成就", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
@@ -224,7 +231,7 @@ fun DashboardScreen(
             }
 
             if (d.provinces.isNotEmpty()) {
-                SectionTitle("省份进度", "已定位 ${d.located} 个网点")
+                SectionTitle("省份进度", "已收录营业日程 ${d.scheduleKnown} 个 · 营业时间 ${d.hoursKnown} 个")
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         d.provinces.take(8).forEach { p ->

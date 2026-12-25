@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -121,9 +122,13 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     put("site_suffix", c.text("SiteSuffix")); put("update_time", c.text("Update_time"))
                     put("updated_at", c.text("UpdatedAt") ?: ts(c.text("Update_time")))
                     put("deleted_at", c.text("DeletedAt"))
-                    put("latitude", c.getDoubleOrNull("Latitude"))
-                    put("longitude", c.getDoubleOrNull("Longitude"))
-                    put("geo_precision", c.text("GeoPrecision"))
+                    val days = JSONArray()
+                    Schedule.DAY_COLUMNS.forEach { col ->
+                        val idx = c.getColumnIndex(col)
+                        val flag = if (idx < 0 || c.isNull(idx)) null else c.getInt(idx)
+                        days.put(flag ?: JSONObject.NULL)
+                    }
+                    put("open_days", days); put("open_hours", c.text("OpenHours") ?: "")
                     put("favorite", c.getIntOr("Favorite", 0))
                 })
             }
@@ -138,6 +143,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     put("note", c.text("Note"))
                     put("status_jing", c.getInt(c.getColumnIndexOrThrow("Status_jing")))
                     put("jing_information", c.text("JingInformation"))
+                    put("jing_cards", c.text("JingCards") ?: "")
                     put("update_time", c.text("Update_time"))
                     put("updated_at", c.text("UpdatedAt") ?: ts(c.text("Update_time")))
                     put("deleted_at", c.text("DeletedAt"))
@@ -145,7 +151,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
             }
         }
         val imageRows = mutableListOf<ImageRow>()
-        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt FROM Image " +
+        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt, Name FROM Image " +
             (if (since.isNotEmpty()) "WHERE COALESCE(UpdatedAt,'') > ? " else "") + "ORDER BY ID",
             if (since.isNotEmpty()) arrayOf(since) else null).use { c ->
             while (c.moveToNext()) {
@@ -158,6 +164,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     updatedAt = c.text("UpdatedAt"),
                     deletedAt = deleted,
                     bytes = if (deleted == null) repo.imageBytes(id) else null,
+                    name = (c.getString(6) ?: "").trim(),
                 ))
             }
         }
@@ -168,7 +175,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 put("uid", row.uid); put("office_uid", row.officeUid)
                 put("sha256", row.sha); put("size", 0); put("ext", "")
                 put("updated_at", row.updatedAt); put("deleted_at", row.deletedAt)
-                put("file", JSONObject.NULL)
+                put("name", row.name); put("file", JSONObject.NULL)
             }
             if (row.bytes != null && row.deletedAt == null) {
                 val (data, ext) = if (compressImages) compress(row.bytes) else row.bytes to extOf(row.bytes)
@@ -193,7 +200,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "3.0.0")
+                put("app_version", "3.2.0")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")
@@ -227,7 +234,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
 
     private data class ImageRow(
         val uid: String, val officeUid: String?, val sha: String?,
-        val updatedAt: String?, val deletedAt: String?, val bytes: ByteArray?,
+        val updatedAt: String?, val deletedAt: String?, val bytes: ByteArray?, val name: String,
     )
 
     fun merge(file: File, backupDir: File?, apply: Boolean, progress: (String, Int, Int) -> Unit): MergeReport {
@@ -299,18 +306,22 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
             db.beginTransaction()
             try {
                 val localOffices = mutableMapOf<String, CursorData>()
+                val flagSelect = Schedule.DAY_COLUMNS.joinToString(", ")
                 db.rawQuery("SELECT ID, UID, Province, City, County, Sitename, ZipCode, Jinrong, Address, Phone, Time, SiteSuffix, " +
-                    "Update_time, UpdatedAt, DeletedAt, Latitude, Longitude, GeoPrecision, GeocodedAt, Favorite FROM PostOfficeInformation", null).use { c ->
+                    "Update_time, UpdatedAt, DeletedAt, Favorite, OpenHours, $flagSelect FROM PostOfficeInformation", null).use { c ->
                     while (c.moveToNext()) {
                         val uid = c.getString(1) ?: continue
+                        val flagValues: List<Int?> = Schedule.DAY_COLUMNS.indices.map { i ->
+                            if (c.isNull(17 + i)) null else c.getInt(17 + i)
+                        }
                         localOffices[uid] = CursorData(
                             id = c.getLong(0), uid = uid, province = c.getString(2), city = c.getString(3),
                             county = c.getString(4), sitename = c.getString(5), zipcode = c.getString(6),
                             jinrong = c.getString(7), address = c.getString(8), phone = c.getString(9),
                             time = c.getString(10), suffix = c.getString(11), updateTime = c.getString(12),
                             updatedAt = c.getString(13), deletedAt = c.getString(14),
-                            latitude = c.getDoubleOrNull("Latitude"), longitude = c.getDoubleOrNull("Longitude"),
-                            precision = c.getString(17), favorite = c.getIntOr("Favorite", 0),
+                            favorite = c.getIntOr("Favorite", 0), openHours = c.getString(16),
+                            openDays = flagValues,
                         )
                     }
                 }
@@ -361,13 +372,14 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
 
                 val localPm = mutableMapOf<String, PmData>()
                 val pmByOffice = mutableMapOf<Long, PmData>()
-                db.rawQuery("SELECT PostOfficeID, UID, Status_ri, Status_jing, Note, JingInformation, Update_time, UpdatedAt, DeletedAt FROM Postmark", null).use { c ->
+                db.rawQuery("SELECT PostOfficeID, UID, Status_ri, Status_jing, Note, JingInformation, Update_time, UpdatedAt, DeletedAt, JingCards FROM Postmark", null).use { c ->
                     while (c.moveToNext()) {
                         val data = PmData(
                             officeId = c.getLong(0), uid = c.getString(1),
                             statusRi = c.getInt(2), statusJing = c.getInt(3),
                             note = c.getString(4), jingInfo = c.getString(5),
                             updateTime = c.getString(6), updatedAt = c.getString(7), deletedAt = c.getString(8),
+                            jingCards = c.getString(9),
                         )
                         data.uid?.let { localPm[it] = data }
                         pmByOffice[data.officeId] = data
@@ -380,8 +392,10 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     val incomingTs = ts(item.text("updated_at"))
                     if (local != null) {
                         val localTs = ts(local.updatedAt)
+                        val incomingCards = item.text("jing_cards")
                         val differ = local.statusRi != item.optInt("status_ri") || local.statusJing != item.optInt("status_jing") ||
-                            (local.note ?: "") != (item.text("note") ?: "") || (local.jingInfo ?: "") != (item.text("jing_information") ?: "")
+                            (local.note ?: "") != (item.text("note") ?: "") || (local.jingInfo ?: "") != (item.text("jing_information") ?: "") ||
+                            (incomingCards != null && (local.jingCards ?: "") != incomingCards)
                         var wins = incomingTs > localTs
                         if (incomingTs == localTs && differ) {
                             report.conflicts++
@@ -392,6 +406,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                                 put("Status_ri", item.optInt("status_ri")); put("Note", item.text("note"))
                                 put("Status_jing", item.optInt("status_jing"))
                                 put("JingInformation", item.text("jing_information"))
+                                if (item.has("jing_cards") && !item.isNull("jing_cards")) put("JingCards", item.text("jing_cards") ?: "")
                                 put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
                                 put("UpdatedAt", incomingTs); put("DeletedAt", item.text("deleted_at"))
                                 put("PostOfficeUID", item.text("office_uid"))
@@ -407,6 +422,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                             put("PostOfficeID", officeId); put("Status_ri", item.optInt("status_ri"))
                             put("Note", item.text("note")); put("Status_jing", item.optInt("status_jing"))
                             put("JingInformation", item.text("jing_information"))
+                            put("JingCards", item.text("jing_cards") ?: "")
                             put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
                             put("UID", uid ?: StampDb.uuid()); put("PostOfficeUID", item.text("office_uid")); put("UpdatedAt", incomingTs)
                         }
@@ -416,10 +432,10 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 }
 
                 val localImages = mutableMapOf<String, ImgData>()
-                db.rawQuery("SELECT ID, UID, UpdatedAt, DeletedAt FROM Image", null).use { c ->
+                db.rawQuery("SELECT ID, UID, UpdatedAt, DeletedAt, Name FROM Image", null).use { c ->
                     while (c.moveToNext()) {
                         val uid = c.getString(1) ?: continue
-                        localImages[uid] = ImgData(c.getLong(0), c.getString(2), c.getString(3))
+                        localImages[uid] = ImgData(c.getLong(0), c.getString(2), c.getString(3), (c.getString(4) ?: "").trim())
                     }
                 }
                 images.forEachIndexed { index, item ->
@@ -430,6 +446,9 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     val incomingTs = ts(item.text("updated_at"))
                     val fileName = item.text("file")
                     val expectedSha = item.text("sha256") ?: ""
+                    val incomingName: String? = if (item.has("name") && !item.isNull("name")) {
+                        (item.text("name") ?: "").trim().take(80)
+                    } else null
                     if (local != null) {
                         if (incomingTs > ts(local.updatedAt)) {
                             if (!item.text("deleted_at").isNullOrBlank()) {
@@ -443,10 +462,17 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                                         put("img", bytes); put("SHA256", sha256(bytes))
                                         put("UpdatedAt", incomingTs); putNull("DeletedAt")
                                         put("PostOfficeID", officeId); put("PostOfficeUID", item.text("office_uid"))
+                                        if (incomingName != null) put("Name", incomingName)
                                     }
                                     db.update("Image", values, "ID=?", arrayOf(local.id.toString()))
                                     report.images.updated++
                                 } else { report.images.skipped++; report.conflicts++ }
+                            } else if (incomingName != null) {
+                                val values = ContentValues().apply {
+                                    put("Name", incomingName); put("UpdatedAt", incomingTs)
+                                }
+                                db.update("Image", values, "ID=?", arrayOf(local.id.toString()))
+                                report.images.updated++
                             } else report.images.skipped++
                         } else report.images.skipped++
                     } else {
@@ -458,6 +484,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                             put("PostOfficeID", officeId); put("img", bytes); put("UID", uid)
                             put("PostOfficeUID", item.text("office_uid")); put("SHA256", sha256(bytes))
                             put("UpdatedAt", incomingTs)
+                            if (incomingName != null) put("Name", incomingName) else putNull("Name")
                         }
                         db.insert("Image", null, values)
                         report.images.added++
@@ -496,16 +523,20 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         val province: String?, val city: String?, val county: String?, val sitename: String?,
         val zipcode: String?, val jinrong: String?, val address: String?, val phone: String?,
         val time: String?, val suffix: String?, val updateTime: String?,
-        val latitude: Double?, val longitude: Double?, val precision: String?, val favorite: Int,
+        val favorite: Int,
+        val openDays: List<Int?>?, val openHours: String?,
     ) {
         fun toContentValues(today: String): ContentValues = ContentValues().apply {
             put("Province", province); put("City", city); put("County", county); put("Sitename", sitename)
             put("ZipCode", zipcode); put("Jinrong", jinrong); put("Address", address); put("Phone", phone)
             put("Time", time); put("SiteSuffix", suffix); put("Update_time", updateTime ?: today)
-            if (latitude == null) putNull("Latitude") else put("Latitude", latitude)
-            if (longitude == null) putNull("Longitude") else put("Longitude", longitude)
-            if (precision == null) putNull("GeoPrecision") else put("GeoPrecision", precision)
             put("Favorite", favorite)
+            if (openHours != null) put("OpenHours", openHours)
+            if (openDays != null) {
+                openDays.forEachIndexed { i, flag ->
+                    if (flag == null) putNull(Schedule.DAY_COLUMNS[i]) else put(Schedule.DAY_COLUMNS[i], flag)
+                }
+            }
         }
 
         fun differs(c: CursorData): Boolean =
@@ -514,16 +545,29 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 (zipcode ?: "") != (c.zipcode ?: "") || (jinrong ?: "") != (c.jinrong ?: "") ||
                 (address ?: "") != (c.address ?: "") || (phone ?: "") != (c.phone ?: "") ||
                 (time ?: "") != (c.time ?: "") || (suffix ?: "") != (c.suffix ?: "") ||
-                latitude != c.latitude || longitude != c.longitude || precision != c.precision || favorite != c.favorite
+                favorite != c.favorite ||
+                (openDays != null && openDays != c.openDays) ||
+                (openHours != null && openHours != (c.openHours ?: ""))
 
         companion object {
+            private fun parseDays(item: JSONObject): List<Int?>? {
+                if (!item.has("open_days") || item.isNull("open_days")) return null
+                val array = item.optJSONArray("open_days") ?: return null
+                val flags = Schedule.emptyFlags().toMutableList()
+                for (i in 0 until minOf(7, array.length())) {
+                    flags[i] = if (array.isNull(i)) null else array.optInt(i, -1).takeIf { it == 0 || it == 1 }
+                }
+                return flags
+            }
+
             fun from(item: JSONObject): OfficeValues = OfficeValues(
                 province = item.text("province"), city = item.text("city"), county = item.text("county"),
                 sitename = item.text("sitename"), zipcode = item.text("zipcode"), jinrong = item.text("jinrong"),
                 address = item.text("address"), phone = item.text("phone"), time = item.text("time"),
                 suffix = item.text("site_suffix"), updateTime = item.text("update_time"),
-                latitude = item.doubleOrNull("latitude"), longitude = item.doubleOrNull("longitude"),
-                precision = item.text("geo_precision"), favorite = item.optInt("favorite", 0),
+                favorite = item.optInt("favorite", 0),
+                openDays = parseDays(item),
+                openHours = if (item.has("open_hours") && !item.isNull("open_hours")) item.optString("open_hours") else null,
             )
         }
     }
@@ -533,25 +577,18 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         val sitename: String?, val zipcode: String?, val jinrong: String?, val address: String?,
         val phone: String?, val time: String?, val suffix: String?, val updateTime: String?,
         val updatedAt: String?, val deletedAt: String?,
-        val latitude: Double?, val longitude: Double?, val precision: String?, val favorite: Int,
+        val favorite: Int, val openDays: List<Int?>, val openHours: String?,
     )
     private data class PmData(
         val officeId: Long, val uid: String?, val statusRi: Int, val statusJing: Int,
         val note: String?, val jingInfo: String?, val updateTime: String?,
-        val updatedAt: String?, val deletedAt: String?,
+        val updatedAt: String?, val deletedAt: String?, val jingCards: String?,
     )
-    private data class ImgData(val id: Long, val updatedAt: String?, val deletedAt: String?)
+    private data class ImgData(val id: Long, val updatedAt: String?, val deletedAt: String?, val name: String)
 
     private fun Cursor.text(column: String): String? {
         val index = getColumnIndexOrThrow(column)
         return if (isNull(index)) null else getString(index)
-    }
-
-    private fun Cursor.getDoubleOrNull(column: String): Double? {
-        val index = getColumnIndex(column)
-        if (index < 0 || isNull(index)) return null
-        val value = getDouble(index)
-        return if (value == 0.0) null else value
     }
 
     private fun Cursor.getIntOr(column: String, fallback: Int): Int {
@@ -562,9 +599,3 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
 
 private fun JSONObject.text(key: String): String? =
     if (!has(key) || isNull(key)) null else optString(key)
-
-private fun JSONObject.doubleOrNull(key: String): Double? {
-    if (!has(key) || isNull(key)) return null
-    val value = optDouble(key, Double.NaN)
-    return if (value.isNaN()) null else value
-}

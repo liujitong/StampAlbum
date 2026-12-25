@@ -21,7 +21,7 @@ from typing import Callable, Optional
 
 import requests
 
-from . import geo
+from . import regions, schedule
 from .db import connect, get_meta, set_meta, utc_now
 
 API_URL = "https://iframe.chinapost.com.cn/api/institutionalsite/findlist.do"
@@ -57,12 +57,15 @@ class OfficialError(Exception):
 
 
 def generate_business_hours(day_flags) -> str:
+    """兼容旧调用：生成“周一营业；周六不营业”的文本摘要。"""
     if not day_flags or len(day_flags) != 7:
         return "未知"
-    return "；".join(f"{day}{'营业' if flag else '不营业'}" for day, flag in zip(WEEKDAYS, day_flags))
+    return schedule.legacy_text(schedule.normalize_flags(day_flags))
 
 
 def official_fields(item: dict) -> dict:
+    flags = schedule.normalize_flags(item.get("dayFlags"))
+    hours = schedule.pick_official_hours(item)
     return {
         "province": (item.get("province") or "").strip(),
         "city": (item.get("cities") or "").strip(),
@@ -73,7 +76,9 @@ def official_fields(item: dict) -> dict:
         "address": (item.get("address") or "").strip(),
         "flagjr": (item.get("flagjr") or "").strip() or "否",
         "phone": (item.get("phone") or "").strip(),
-        "time": generate_business_hours(item.get("dayFlags", [])),
+        "time": schedule.summarize(flags, hours),
+        "open_flags": flags,
+        "open_hours": hours,
     }
 
 
@@ -261,6 +266,14 @@ def apply_items_to_db(db_path: str, items: list[dict], mode: str = "smart", dry_
                         if field_key == "time" and incoming == "未知":
                             continue
                         changes[column] = incoming
+                incoming_flags = f.get("open_flags") or [None] * 7
+                current_flags = schedule.row_flags(row)
+                if schedule.flags_known(incoming_flags) and incoming_flags != current_flags:
+                    for column, flag in zip(schedule.DAY_COLUMNS, incoming_flags):
+                        changes[column] = flag
+                incoming_hours = schedule.normalize_hours(f.get("open_hours"))
+                if incoming_hours and incoming_hours != (row["OpenHours"] or "").strip():
+                    changes["OpenHours"] = incoming_hours
                 if changes:
                     stats["updated"] += 1
                     if not dry_run:
@@ -277,14 +290,18 @@ def apply_items_to_db(db_path: str, items: list[dict], mode: str = "smart", dry_
                 if dry_run:
                     continue
                 uid = uuid.uuid4().hex
+                day_columns = ", ".join(f'"{column}"' for column in schedule.DAY_COLUMNS)
+                day_marks = ", ".join("?" for _ in schedule.DAY_COLUMNS)
                 cursor = conn.execute(
                     'INSERT INTO "PostOfficeInformation" '
                     '("Province", "City", "County", "Sitename", "ZipCode", "Jinrong", "Address", '
-                    '"Phone", "Time", "SiteSuffix", "Update_time", "UID", "UpdatedAt", "Favorite") '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)',
+                    '"Phone", "Time", "SiteSuffix", "Update_time", "UID", "UpdatedAt", "Favorite", '
+                    + day_columns + ', "OpenHours") '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ' + day_marks + ', ?)',
                     (f["province"] or None, f["city"] or None, f["county"] or None, f["sitename"] or None,
                      f["zipcode"] or None, f["flagjr"] or None, f["address"] or None,
-                     f["phone"] or None, f["time"], f["sitesuffix"] or None, today, uid, now),
+                     f["phone"] or None, f["time"], f["sitesuffix"] or None, today, uid, now,
+                     *f.get("open_flags", [None] * 7), f.get("open_hours") or ""),
                 )
                 new_id = cursor.lastrowid
                 seen_ids.add(new_id)
@@ -588,7 +605,7 @@ def build_jobs(scope_provinces: Optional[list[str]] = None, include_all: bool = 
     if not include_all and scope_provinces:
         provinces = list(dict.fromkeys(p for p in scope_provinces if p))
     else:
-        provinces = geo.province_names()
+        provinces = regions.province_names()
     return [{"province": province, "city": "", "county": ""} for province in provinces]
 
 

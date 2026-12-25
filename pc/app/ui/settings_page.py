@@ -1,54 +1,92 @@
-"""设置页：外观、地图与高德 Key、备份/恢复/体检、自动更新计划与关于。"""
+"""设置页：外观、应用更新（Gitee/GitHub Releases）、数据安全、自动更新计划与关于。"""
 from __future__ import annotations
 
 import os
-import sqlite3
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
-                               QListWidget, QScrollArea, QVBoxLayout, QWidget)
-from PySide6.QtCore import QUrl
-from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, LineEdit, PrimaryPushButton,
-                            PushButton, StrongBodyLabel)
+                               QListWidget, QProgressBar, QScrollArea, QVBoxLayout, QWidget)
+from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, PrimaryPushButton,
+                            PushButton, StrongBodyLabel, SwitchButton)
 
-from .. import backup, official, repo
-from ..config import APP_NAME, APP_VERSION, home_root
+from .. import app_updater, backup, official, repo
+from ..config import APP_NAME, APP_VERSION, cache_root, home_root
 from ..context import AppContext
 from ..db import get_meta
 from . import theme, widgets
-from .widgets import PageHeader, PillLabel, SurfaceCard, card_title, format_time
+from .widgets import PageHeader, PillLabel, SurfaceCard, card_title
+
+SOURCE_LABELS = ["自动（Gitee + GitHub）", "仅 Gitee", "仅 GitHub"]
+SOURCE_VALUES = ["auto", "gitee", "github"]
+
+
+class UpdateCheckWorker(QThread):
+    done = Signal(dict)
+
+    def __init__(self, source: str, parent=None):
+        super().__init__(parent)
+        self.source = source
+
+    def run(self):  # noqa: D401
+        try:
+            result = app_updater.check_for_update(APP_VERSION, self.source, "pc")
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "available": False, "current": APP_VERSION, "error": str(exc)}
+        self.done.emit(result)
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int, int)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, info: dict, dest_dir: Path, parent=None):
+        super().__init__(parent)
+        self.info = info
+        self.dest_dir = dest_dir
+
+    def run(self):  # noqa: D401
+        try:
+            result = app_updater.download_update(
+                self.info, self.dest_dir, progress=lambda done, total: self.progress.emit(done, total)
+            )
+            self.done.emit(result)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
 
 
 class BackupListDialog(QDialog):
     def __init__(self, backups: list[Path], parent=None):
         super().__init__(parent)
         self.setWindowTitle("恢复备份")
-        self.setMinimumSize(500, 380)
+        self.setMinimumSize(540, 400)
         self._selected: Path | None = None
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(26, 22, 26, 20)
+        layout.setSpacing(12)
         layout.addWidget(widgets.SubtitleLabel("选择一个备份恢复"))
         layout.addWidget(CaptionLabel("恢复前会自动备份当前数据库；恢复后页面数据会刷新。"))
         self.list_widget = QListWidget()
+        self.list_widget.setAlternatingRowColors(False)
         for path in backups:
             size = path.stat().st_size / 1024
             modified = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-            item_text = f"{path.name}　·　{modified}　·　{size:.0f} KB"
-            self.list_widget.addItem(item_text)
+            self.list_widget.addItem(f"{path.name}　·　{modified}　·　{size:.0f} KB")
         if backups:
             self.list_widget.setCurrentRow(0)
         layout.addWidget(self.list_widget, 1)
         row = QHBoxLayout()
+        row.setSpacing(10)
         row.addStretch(1)
         cancel = PushButton("取消")
+        cancel.setMinimumWidth(92)
         cancel.clicked.connect(self.reject)
         ok = PrimaryPushButton("恢复所选")
+        ok.setMinimumWidth(110)
         ok.clicked.connect(self._accept)
         row.addWidget(cancel)
         row.addWidget(ok)
@@ -69,6 +107,10 @@ class SettingsPage(QWidget):
     def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
         self.ctx = ctx
+        self._update_result: dict | None = None
+        self._downloaded: dict | None = None
+        self._check_worker: UpdateCheckWorker | None = None
+        self._download_worker: UpdateDownloadWorker | None = None
         self.setObjectName("SettingsPage")
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -83,10 +125,10 @@ class SettingsPage(QWidget):
         layout.setContentsMargins(28, 22, 28, 28)
         layout.setSpacing(14)
         scroll.setWidget(content)
-        layout.addWidget(PageHeader("设置", "外观、地图、数据安全与自动化"))
+        layout.addWidget(PageHeader("设置", "外观、应用更新、数据安全与自动化"))
 
         # ---------------- 外观
-        look_card = SurfaceCard(padding=16)
+        look_card = SurfaceCard(padding=18)
         look_card.body.addWidget(card_title("外观"))
         look_row = QHBoxLayout()
         look_row.setSpacing(10)
@@ -96,10 +138,10 @@ class SettingsPage(QWidget):
         self.theme_combo.setCurrentIndex(1 if ctx.settings.get("theme") == "dark" else 0)
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         look_row.addWidget(self.theme_combo)
-        look_row.addSpacing(16)
+        look_row.addSpacing(18)
         look_row.addWidget(BodyLabel("界面字号"))
         self.font_combo = ComboBox()
-        for label, value in theme.FONT_SCALE_CHOICES:
+        for label, _value in theme.FONT_SCALE_CHOICES:
             self.font_combo.addItem(label)
         scale_values = [v for _, v in theme.FONT_SCALE_CHOICES]
         current_scale = int(ctx.settings.get("font_scale") or 100)
@@ -110,43 +152,70 @@ class SettingsPage(QWidget):
         look_card.body.addLayout(look_row)
         layout.addWidget(look_card)
 
-        # ---------------- 地图
-        map_card = SurfaceCard(padding=16)
-        map_card.body.addWidget(card_title("邮戳地图"))
-        map_row = QHBoxLayout()
-        map_row.addWidget(BodyLabel("底图风格"))
-        self.map_style_combo = ComboBox()
-        self.map_style_combo.addItems([geo_label for geo_label in ("矢量地图（带路网与注记）", "卫星影像")])
-        self.map_style_combo.setCurrentIndex(1 if ctx.settings.get("map_style") == "satellite" else 0)
-        self.map_style_combo.currentIndexChanged.connect(self._on_map_style)
-        map_row.addWidget(self.map_style_combo)
-        map_row.addStretch(1)
-        map_card.body.addLayout(map_row)
-        key_row = QHBoxLayout()
-        key_row.addWidget(BodyLabel("高德 Web 服务 Key（可选）"))
-        self.key_edit = LineEdit()
-        self.key_edit.setPlaceholderText("留空则使用离线区县中心点近似定位")
-        self.key_edit.setText(ctx.settings.get("amap_key") or "")
-        self.key_edit.setEchoMode(LineEdit.EchoMode.Password)
-        self.key_edit.setMinimumWidth(320)
-        key_row.addWidget(self.key_edit, 1)
-        self.key_status = PillLabel("已配置" if (ctx.settings.get("amap_key") or "").strip() else "未配置",
-                                    "green" if (ctx.settings.get("amap_key") or "").strip() else "amber")
-        key_row.addWidget(self.key_status)
-        save_key_btn = PrimaryPushButton("保存 Key")
-        save_key_btn.clicked.connect(self._save_key)
-        key_row.addWidget(save_key_btn)
-        map_card.body.addLayout(key_row)
-        hint = CaptionLabel("底图瓦片使用高德公开 XYZ 瓦片，无需 Key；只有「高德精确校准」在线地理编码需要免费的 Web 服务 Key"
-                            "（在高德开放平台创建“Web服务”类型应用即可）。离线定位精度为区县近似，可在地图上右键手动标注。")
-        hint.setWordWrap(True)
-        map_card.body.addWidget(hint)
-        layout.addWidget(map_card)
+        # ---------------- 应用更新（Gitee / GitHub Releases）
+        upd_card = SurfaceCard(padding=18)
+        upd_head = QHBoxLayout()
+        upd_head.setSpacing(10)
+        upd_head.addWidget(card_title("应用更新"))
+        upd_head.addWidget(PillLabel(f"当前 v{APP_VERSION}", "primary"))
+        upd_head.addStretch(1)
+        upd_head.addWidget(CaptionLabel("更新源"))
+        self.update_source_combo = ComboBox()
+        self.update_source_combo.addItems(SOURCE_LABELS)
+        source = ctx.settings.get("app_update_source") or "auto"
+        self.update_source_combo.setCurrentIndex(SOURCE_VALUES.index(source) if source in SOURCE_VALUES else 0)
+        self.update_source_combo.setMinimumWidth(190)
+        self.update_source_combo.currentIndexChanged.connect(self._on_update_source_changed)
+        upd_head.addWidget(self.update_source_combo)
+        self.check_update_btn = PrimaryPushButton("检查更新")
+        self.check_update_btn.setMinimumWidth(112)
+        self.check_update_btn.clicked.connect(lambda: self._check_update(silent=False))
+        upd_head.addWidget(self.check_update_btn)
+        upd_card.body.addLayout(upd_head)
+        self.auto_check_update = CheckBox("启动时自动检查新版本")
+        self.auto_check_update.setChecked(bool(ctx.settings.get("app_auto_check", True)))
+        self.auto_check_update.stateChanged.connect(self._on_auto_check_changed)
+        upd_card.body.addWidget(self.auto_check_update)
+        self.update_status = CaptionLabel("点击「检查更新」从 Gitee / GitHub Releases 发现新版本；下载后自动校验 SHA-256。")
+        self.update_status.setWordWrap(True)
+        upd_card.body.addWidget(self.update_status)
+        self.update_notes = BodyLabel("")
+        self.update_notes.setWordWrap(True)
+        self.update_notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.update_notes.setVisible(False)
+        upd_card.body.addWidget(self.update_notes)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setFixedHeight(8)
+        self.update_progress.setTextVisible(False)
+        self.update_progress.setVisible(False)
+        upd_card.body.addWidget(self.update_progress)
+        self.update_detail = CaptionLabel("")
+        self.update_detail.setWordWrap(True)
+        upd_card.body.addWidget(self.update_detail)
+        upd_actions = QHBoxLayout()
+        upd_actions.setSpacing(8)
+        self.download_update_btn = PrimaryPushButton(FluentIcon.DOWNLOAD, "下载并校验")
+        self.download_update_btn.clicked.connect(self._download_update)
+        self.download_update_btn.setVisible(False)
+        self.install_update_btn = PushButton(FluentIcon.SYNC, "立即更新并重启")
+        self.install_update_btn.clicked.connect(self._install_update)
+        self.install_update_btn.setVisible(False)
+        self.release_page_btn = PushButton(FluentIcon.LINK, "打开发布页")
+        self.release_page_btn.clicked.connect(self._open_release_page)
+        self.release_page_btn.setVisible(False)
+        upd_actions.addWidget(self.download_update_btn)
+        upd_actions.addWidget(self.install_update_btn)
+        upd_actions.addWidget(self.release_page_btn)
+        upd_actions.addStretch(1)
+        upd_card.body.addLayout(upd_actions)
+        layout.addWidget(upd_card)
 
         # ---------------- 数据与安全
-        data_card = SurfaceCard(padding=16)
+        data_card = SurfaceCard(padding=18)
         data_card.body.addWidget(card_title("数据与安全"))
         path_row = QHBoxLayout()
+        path_row.setSpacing(8)
         path_row.addWidget(CaptionLabel("数据库"))
         path_label = BodyLabel(self.ctx.db_path)
         path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -156,6 +225,7 @@ class SettingsPage(QWidget):
         path_row.addWidget(copy_btn)
         data_card.body.addLayout(path_row)
         config_row = QHBoxLayout()
+        config_row.setSpacing(8)
         config_row.addWidget(CaptionLabel("配置/缓存/备份"))
         config_label = BodyLabel(str(home_root()))
         config_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -164,7 +234,7 @@ class SettingsPage(QWidget):
         config_copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(str(home_root())))
         config_row.addWidget(config_copy)
         data_card.body.addLayout(config_row)
-        config_hint = CaptionLabel("所有设置、瓦片缓存、日志与备份只保存在程序所在目录，不写入系统 APPDATA，卸载/迁移时整目录拷贝即可。")
+        config_hint = CaptionLabel("所有设置、更新包缓存、日志与备份只保存在程序所在目录，不写入系统 APPDATA；整目录拷贝即可迁移。")
         config_hint.setWordWrap(True)
         data_card.body.addWidget(config_hint)
         btn_row = QHBoxLayout()
@@ -191,7 +261,7 @@ class SettingsPage(QWidget):
         layout.addWidget(data_card)
 
         # ---------------- 自动更新
-        auto_card = SurfaceCard(padding=16)
+        auto_card = SurfaceCard(padding=18)
         auto_card.body.addWidget(card_title("官网数据自动更新"))
         self.auto_info = CaptionLabel("")
         self.auto_info.setWordWrap(True)
@@ -202,18 +272,26 @@ class SettingsPage(QWidget):
         layout.addWidget(auto_card)
 
         # ---------------- 关于
-        about_card = SurfaceCard(padding=16)
+        about_card = SurfaceCard(padding=18)
         about_card.body.addWidget(card_title("关于"))
         form = QFormLayout()
-        form.setSpacing(6)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
         form.addRow("应用", BodyLabel(f"{APP_NAME} {APP_VERSION}"))
         form.addRow("设备", BodyLabel(f"{ctx.device_name()} · {ctx.device_id()[:8]}"))
-        form.addRow("数据来源", BodyLabel("中国邮政官网网点接口（仅作个人集邮记录）、高德公开瓦片、阿里 DataV 行政区划中心点"))
-        form.addRow("版本说明", CaptionLabel("v3.1：成就中心（七大类五档位·积分等级）、统计可视化中心（环形图/热力图/月度趋势/排行）、配置与缓存仅保存于程序目录；延续 v3.0 现代界面、统一同步页、官网全量并发更新与月度计划、邮戳地图、收藏与备份体检"))
+        form.addRow("数据来源", BodyLabel("中国邮政官网网点接口（仅作个人集邮记录）、行政区划静态数据"))
+        version_note = CaptionLabel(
+            "v3.2：营业日程改为周一至周日七色块并支持官网营业时间；景戳信息自动拆分计数并可填写戳卡名称；"
+            "戳图支持自定义命名；彻底移除地图功能；支持从 Gitee / GitHub Releases 发现、校验并安装新版本。"
+        )
+        version_note.setWordWrap(True)
+        form.addRow("版本说明", version_note)
         about_card.body.addLayout(form)
         layout.addWidget(about_card)
         layout.addStretch(1)
 
+    # ------------------------------------------------------------ 外观
     def _on_theme_changed(self, index: int):
         self.ctx.settings["theme"] = "dark" if index == 1 else "light"
         self.ctx.apply_appearance()
@@ -223,21 +301,140 @@ class SettingsPage(QWidget):
         self.ctx.settings["font_scale"] = values[max(0, min(index, len(values) - 1))]
         self.ctx.apply_appearance()
 
-    def _on_map_style(self, index: int):
-        self.ctx.settings["map_style"] = "satellite" if index == 1 else "vector"
+    # ------------------------------------------------------------ 应用更新
+    def _on_update_source_changed(self, index: int):
+        self.ctx.settings["app_update_source"] = SOURCE_VALUES[max(0, min(index, len(SOURCE_VALUES) - 1))]
         self.ctx.save_settings()
-        if self.ctx.main_window is not None:
-            page = self.ctx.main_window.pages.get("map")
-            if page is not None:
-                page.map_widget.set_style(self.ctx.settings["map_style"])
+        self.update_status.setText("更新源已切换，点击「检查更新」重新检测。")
+        self._reset_update_actions()
 
-    def _save_key(self):
-        key = self.key_edit.text().strip()
-        self.ctx.settings["amap_key"] = key
+    def _on_auto_check_changed(self, state):
+        self.ctx.settings["app_auto_check"] = bool(state) if not isinstance(state, int) else state != 0
         self.ctx.save_settings()
-        self.key_status.set_status("已配置" if key else "未配置", "green" if key else "amber")
-        widgets.toast(self, "success", "已保存高德 Key" if key else "已清除高德 Key")
 
+    def _reset_update_actions(self):
+        self._update_result = None
+        self._downloaded = None
+        for widget in (self.download_update_btn, self.install_update_btn, self.release_page_btn,
+                       self.update_notes, self.update_progress):
+            widget.setVisible(False)
+        self.update_detail.setText("")
+
+    def check_update_silently(self):
+        if not self.ctx.settings.get("app_auto_check", True):
+            return
+        self._check_update(silent=True)
+
+    def _check_update(self, silent: bool = False):
+        if self._check_worker is not None and self._check_worker.isRunning():
+            return
+        self._reset_update_actions()
+        self.check_update_btn.setEnabled(False)
+        self.update_status.setText("正在检查 Gitee / GitHub Releases…")
+        source = SOURCE_VALUES[max(0, self.update_source_combo.currentIndex())]
+        self._check_worker = UpdateCheckWorker(source, self)
+        self._check_worker.done.connect(lambda result, quiet=silent: self._on_check_done(result, quiet))
+        self._check_worker.start()
+
+    def _on_check_done(self, result: dict, silent: bool = False):
+        self.check_update_btn.setEnabled(True)
+        self._update_result = result
+        if not result.get("ok"):
+            message = result.get("error") or "网络不可用"
+            self.update_status.setText(f"检查失败：{message}")
+            if not silent:
+                widgets.toast(self, "error", "检查更新失败", message)
+            return
+        if not result.get("available"):
+            self.update_status.setText(f"当前已是最新版本 v{APP_VERSION}（更新源可用）。")
+            if not silent:
+                widgets.toast(self, "success", "已是最新版本", f"当前 v{APP_VERSION}")
+            return
+        latest = result.get("latest") or {}
+        asset = result.get("asset") or {}
+        source_name = "Gitee" if latest.get("source") == "gitee" else "GitHub"
+        self.update_status.setText(
+            f"发现新版本 v{app_updater.parse_version(latest.get('version')) and '.'.join(str(x) for x in app_updater.parse_version(latest.get('version'))[:3])}"
+            f"（当前 v{APP_VERSION} · 来源 {source_name}）。"
+        )
+        notes = (latest.get("notes") or "").strip()
+        self.update_notes.setText(notes[:800] + ("…" if len(notes) > 800 else ""))
+        self.update_notes.setVisible(bool(notes))
+        size_mb = (int(asset.get("size") or 0) / 1024 / 1024)
+        verify_text = "提供 SHA-256 校验文件" if result.get("checksum_asset") else "该 Release 未提供校验文件"
+        self.update_detail.setText(f"安装包：{asset.get('name')} · {size_mb:.1f} MB · {verify_text}")
+        self.download_update_btn.setVisible(True)
+        self.download_update_btn.setEnabled(True)
+        self.release_page_btn.setVisible(bool(latest.get("html_url")))
+        if not silent:
+            widgets.toast(self, "info", f"发现新版本 v{latest.get('version')}", "点击「下载并校验」获取更新包")
+
+    def _download_update(self):
+        info = self._update_result
+        if not info or not info.get("available"):
+            return
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
+        self.download_update_btn.setEnabled(False)
+        self.install_update_btn.setVisible(False)
+        self.update_progress.setVisible(True)
+        self.update_progress.setValue(0)
+        self.update_status.setText("正在下载更新包…")
+        self._download_worker = UpdateDownloadWorker(info, app_updater.updates_dir(cache_root()), self)
+        self._download_worker.progress.connect(self._on_download_progress)
+        self._download_worker.done.connect(self._on_download_done)
+        self._download_worker.failed.connect(self._on_download_failed)
+        self._download_worker.start()
+
+    def _on_download_progress(self, done: int, total: int):
+        if total > 0:
+            self.update_progress.setRange(0, 100)
+            self.update_progress.setValue(min(100, int(done * 100 / total)))
+            self.update_status.setText(f"正在下载更新包… {done / 1024 / 1024:.1f} / {total / 1024 / 1024:.1f} MB")
+        else:
+            self.update_progress.setRange(0, 0)
+            self.update_status.setText(f"正在下载更新包… {done / 1024 / 1024:.1f} MB")
+
+    def _on_download_done(self, result: dict):
+        self._downloaded = result
+        self.update_progress.setVisible(False)
+        self.download_update_btn.setEnabled(True)
+        verified = bool(result.get("verified"))
+        self.update_status.setText("更新包下载完成并通过 SHA-256 校验。" if verified else "更新包下载完成（Release 未提供校验文件）。")
+        self.update_detail.setText(f"已保存到：{result['path']} · {result['size'] / 1024 / 1024:.1f} MB")
+        if getattr(sys, "frozen", False):
+            self.install_update_btn.setVisible(True)
+        else:
+            self.update_status.setText(self.update_status.text() + " 源码模式仅下载，不执行自替换。")
+        widgets.toast(self, "success", "更新包已就绪", "点击「立即更新并重启」完成升级" if getattr(sys, "frozen", False) else "可在打包版中自动安装")
+
+    def _on_download_failed(self, message: str):
+        self.update_progress.setVisible(False)
+        self.download_update_btn.setEnabled(True)
+        self.update_status.setText(f"下载失败：{message}")
+        widgets.toast(self, "error", "更新包下载失败", message)
+
+    def _install_update(self):
+        if not self._downloaded:
+            return
+        latest = (self._update_result or {}).get("latest") or {}
+        if not widgets.confirm(self, "立即更新", f"将退出程序、替换为 v{latest.get('version')} 并自动重启。\n确定现在更新吗？",
+                               "更新并重启", "稍后"):
+            return
+        try:
+            app_updater.prepare_apply_windows(self._downloaded["path"], pid=os.getpid(), work_dir=home_root())
+            widgets.toast(self, "info", "正在退出并应用更新", "程序会自动重启")
+            QTimer.singleShot(350, lambda: self.ctx.main_window.close() if self.ctx.main_window else None)
+        except Exception as exc:  # noqa: BLE001
+            widgets.toast(self, "error", "无法启动更新", str(exc))
+
+    def _open_release_page(self):
+        latest = (self._update_result or {}).get("latest") or {}
+        url = str(latest.get("html_url") or "")
+        if url.startswith("https://"):
+            QDesktopServices.openUrl(QUrl(url))
+
+    # ------------------------------------------------------------ 数据与安全
     def _backup_now(self):
         try:
             path = backup.create_backup(self.ctx.db_path, self.ctx.backups_dir, "手动")

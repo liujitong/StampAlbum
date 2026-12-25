@@ -12,7 +12,6 @@ from . import theme, widgets
 from .achievements_page import AchievementsPage
 from .dashboard_page import DashboardPage
 from .gallery_page import GalleryPage
-from .map_page import MapPage
 from .offices_page import OfficesPage
 from .settings_page import SettingsPage
 from .stats_page import StatsPage
@@ -22,7 +21,6 @@ from .update_page import UpdatePage
 NAV_ITEMS = [
     ("dashboard", "工作台", FluentIcon.HOME),
     ("offices", "网点管理", FluentIcon.LIBRARY),
-    ("map", "邮戳地图", FluentIcon.GLOBE),
     ("stats", "统计中心", FluentIcon.PIE_SINGLE),
     ("achievements", "成就中心", FluentIcon.CERTIFICATE),
     ("gallery", "戳卡画廊", FluentIcon.PHOTO),
@@ -46,7 +44,6 @@ class MainWindow(FluentWindow):
         self.pages: dict[str, object] = {}
         self.pages["dashboard"] = DashboardPage(self.ctx)
         self.pages["offices"] = OfficesPage(self.ctx)
-        self.pages["map"] = MapPage(self.ctx)
         self.pages["stats"] = StatsPage(self.ctx)
         self.pages["achievements"] = AchievementsPage(self.ctx)
         self.pages["gallery"] = GalleryPage(self.ctx)
@@ -58,8 +55,8 @@ class MainWindow(FluentWindow):
             self.addSubInterface(self.pages[key], icon, text)
         self.addSubInterface(self.pages["settings"], FluentIcon.SETTING, "设置",
                              position=NavigationItemPosition.BOTTOM)
-        self._key_order = ["dashboard", "offices", "map", "stats", "achievements", "gallery", "sync", "update", "settings"]
-        for index, key in enumerate(self._key_order[:9], 1):
+        self._key_order = ["dashboard", "offices", "stats", "achievements", "gallery", "sync", "update", "settings"]
+        for index, key in enumerate(self._key_order, 1):
             shortcut = QShortcut(QKeySequence(f"Ctrl+{index}"), self)
             shortcut.activated.connect(lambda k=key: self.navigate(k))
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
@@ -84,6 +81,7 @@ class MainWindow(FluentWindow):
         self._schedule_timer.timeout.connect(self._check_schedule)
         self._schedule_timer.start()
         QTimer.singleShot(3500, self._check_schedule)
+        QTimer.singleShot(6500, self._check_app_update)
         self._refresh_current()
 
     # ------------------------------------------------------------ 导航
@@ -135,6 +133,15 @@ class MainWindow(FluentWindow):
         elif self._running_flag:
             self._running_flag = False
             self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+
+    def _check_app_update(self) -> None:
+        """启动后后台静默检查应用更新，发现新版本时在设置页提示。"""
+        try:
+            settings_page = self.pages.get("settings")
+            if settings_page is not None and hasattr(settings_page, "check_update_silently"):
+                settings_page.check_update_silently()
+        except Exception:
+            pass
 
     def _check_schedule(self) -> None:
         try:

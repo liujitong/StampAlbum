@@ -2,6 +2,7 @@ package com.liujitong.stampalbum.ui
 
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -35,6 +37,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.liujitong.stampalbum.data.Schedule
 import androidx.compose.foundation.Image
 
 data class StatusStyle(val text: String, val container: Color, val content: Color)
@@ -212,6 +215,50 @@ fun Thumb(bytes: ByteArray?, modifier: Modifier = Modifier, maxSize: Int = 600) 
         if (bitmap != null) {
             Image(bitmap = bitmap, contentDescription = null, contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxWidth().size(120.dp))
+        }
+    }
+}
+
+/** 周一至周日七色块：营业=绿、休息=红、未知=灰。 */
+@Composable
+fun WeekScheduleBar(
+    openDays: List<Int?>,
+    modifier: Modifier = Modifier,
+    boxHeight: Int = 38,
+    onDayClick: ((Int) -> Unit)? = null,
+) {
+    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        for (i in 0 until 7) {
+            val flag = openDays.getOrNull(i)
+            val bg = when (flag) {
+                1 -> Color(0xFF2E9E5B)
+                0 -> Color(0xFFD9534F)
+                else -> Color(0xFF9AA0A6)
+            }
+            val base = Modifier.weight(1f).height(boxHeight.dp).clip(RoundedCornerShape(9.dp)).background(bg)
+            Box(
+                modifier = if (onDayClick != null) base.clickable { onDayClick(i) } else base,
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = Schedule.DAY_LABELS[i].removePrefix("周"),
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun ScheduleLegend(modifier: Modifier = Modifier) {
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        listOf("营业" to Color(0xFF2E9E5B), "休息" to Color(0xFFD9534F), "未知" to Color(0xFF9AA0A6)).forEach { (label, color) ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.size(10.dp).clip(RoundedCornerShape(50)).background(color))
+                Text(label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }

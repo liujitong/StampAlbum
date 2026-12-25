@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liujitong.stampalbum.data.Office
 import com.liujitong.stampalbum.data.Repository
+import com.liujitong.stampalbum.data.Schedule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -269,13 +270,21 @@ private fun OfficeCard(office: Office, onClick: () -> Unit, onFavorite: () -> Un
                 val extra = listOfNotNull(
                     office.zipcode?.takeIf { it.isNotBlank() }?.let { "邮编 $it" },
                     office.jinrong?.takeIf { it.isNotBlank() }?.let { "金融 $it" },
-                    office.latitude?.takeIf { office.longitude != null }?.let { "已定位" },
                 ).joinToString(" · ")
                 if (extra.isNotBlank()) Text(extra, fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val addressText = office.address ?: ""
                 if (addressText.isNotBlank()) {
                     Text(addressText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                WeekScheduleBar(office.openDays, Modifier.padding(top = 3.dp), boxHeight = 24)
+                val hours = Schedule.normalizeHours(office.openHours)
+                val scheduleText = if (Schedule.flagsKnown(office.openDays) || hours.isNotBlank()) {
+                    Schedule.summarize(office.openDays, hours)
+                } else office.time.orEmpty()
+                if (scheduleText.isNotBlank() && scheduleText != "未知") {
+                    Text(scheduleText, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

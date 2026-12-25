@@ -29,6 +29,7 @@ from typing import Callable, Optional
 
 from . import backup as backup_mod
 from .config import APP_VERSION, SYNC_FORMAT_VERSION
+from . import schedule
 from .db import connect, device_id, device_name, get_meta, utc_now
 
 FORMAT = "stamp-album-sync"
@@ -91,8 +92,8 @@ def office_row_to_dict(row) -> dict:
         "site_suffix": row["SiteSuffix"], "update_time": row["Update_time"],
         "updated_at": row["UpdatedAt"] or _ts(row["Update_time"]),
         "deleted_at": row["DeletedAt"],
-        "latitude": row["Latitude"], "longitude": row["Longitude"],
-        "geo_precision": row["GeoPrecision"], "favorite": int(row["Favorite"] or 0),
+        "open_days": schedule.row_flags(row), "open_hours": row["OpenHours"] or "",
+        "favorite": int(row["Favorite"] or 0),
     }
 
 
@@ -132,7 +133,7 @@ def export_zip(db_path: str | Path, zip_path: str | Path, compress_images: bool 
                 "uid": row["UID"], "office_uid": row["PostOfficeUID"],
                 "status_ri": row["Status_ri"], "note": row["Note"],
                 "status_jing": row["Status_jing"], "jing_information": row["JingInformation"],
-                "update_time": row["Update_time"],
+                "jing_cards": row["JingCards"] or "", "update_time": row["Update_time"],
                 "updated_at": row["UpdatedAt"] or _ts(row["Update_time"]),
                 "deleted_at": row["DeletedAt"],
             }, ensure_ascii=False) + "\n"
@@ -148,6 +149,7 @@ def export_zip(db_path: str | Path, zip_path: str | Path, compress_images: bool 
                 "uid": row["UID"], "office_uid": row["PostOfficeUID"],
                 "sha256": row["SHA256"], "size": 0, "ext": "",
                 "updated_at": row["UpdatedAt"], "deleted_at": row["DeletedAt"], "file": None,
+                "name": row["Name"] or "",
             }
             if row["img"] is not None and not row["DeletedAt"]:
                 data = bytes(row["img"])
@@ -270,7 +272,6 @@ _OFFICE_COMPARE_FIELDS = [
     ("province", "Province"), ("city", "City"), ("county", "County"), ("sitename", "Sitename"),
     ("zipcode", "ZipCode"), ("jinrong", "Jinrong"), ("address", "Address"), ("phone", "Phone"),
     ("time", "Time"), ("site_suffix", "SiteSuffix"), ("favorite", "Favorite"),
-    ("latitude", "Latitude"), ("longitude", "Longitude"), ("geo_precision", "GeoPrecision"),
 ]
 
 
@@ -283,6 +284,10 @@ def _office_differs(item: dict, local) -> bool:
                 return True
         elif (a if a is not None else "") != (b if b is not None else ""):
             return True
+    if item.get("open_days") is not None and schedule.normalize_flags(item.get("open_days")) != schedule.row_flags(local):
+        return True
+    if item.get("open_hours") is not None and (item.get("open_hours") or "") != (local["OpenHours"] or ""):
+        return True
     return False
 
 
@@ -351,16 +356,22 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                             report["conflicts_resolved"] += 1
                     if incoming_wins and (incoming_ts > local_ts or differs):
                         deleted = item.get("deleted_at")
+                        incoming_flags = (schedule.normalize_flags(item.get("open_days"))
+                                          if item.get("open_days") is not None else schedule.row_flags(local))
+                        incoming_hours = (item.get("open_hours") if item.get("open_hours") is not None
+                                          else (local["OpenHours"] or ""))
+                        day_assign = ", ".join(f'"{column}"=?' for column in schedule.DAY_COLUMNS)
                         conn.execute(
                             'UPDATE "PostOfficeInformation" SET "Province"=?, "City"=?, "County"=?, "Sitename"=?, '
                             '"ZipCode"=?, "Jinrong"=?, "Address"=?, "Phone"=?, "Time"=?, "SiteSuffix"=?, '
-                            '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "Latitude"=?, "Longitude"=?, '
-                            '"GeoPrecision"=?, "Favorite"=? WHERE "ID"=?',
+                            + day_assign + ', "OpenHours"=?, '
+                            '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "Favorite"=? WHERE "ID"=?',
                             (item.get("province"), item.get("city"), item.get("county"), item.get("sitename"),
                              item.get("zipcode"), item.get("jinrong"), item.get("address"), item.get("phone"),
-                             item.get("time"), item.get("site_suffix"), item.get("update_time") or utc_now()[:10],
-                             incoming_ts, deleted, item.get("latitude"), item.get("longitude"),
-                             item.get("geo_precision"), int(item.get("favorite") or 0), local["ID"]),
+                             item.get("time"), item.get("site_suffix"),
+                             *incoming_flags, incoming_hours or "",
+                             item.get("update_time") or utc_now()[:10],
+                             incoming_ts, deleted, int(item.get("favorite") or 0), local["ID"]),
                         )
                         if deleted and not local["DeletedAt"]:
                             report["offices"]["deleted"] += 1
@@ -372,17 +383,18 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                     if item.get("deleted_at"):
                         report["offices"]["skipped"] += 1
                         continue
+                    day_columns = ", ".join(f'"{column}"' for column in schedule.DAY_COLUMNS)
+                    day_marks = ", ".join("?" for _ in schedule.DAY_COLUMNS)
                     cursor = conn.execute(
                         'INSERT INTO "PostOfficeInformation" '
                         '("Province","City","County","Sitename","ZipCode","Jinrong","Address","Phone","Time",'
-                        '"SiteSuffix","Update_time","UID","UpdatedAt","DeletedAt","Latitude","Longitude",'
-                        '"GeoPrecision","Favorite") '
-                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        '"SiteSuffix","Update_time","UID","UpdatedAt","DeletedAt","Favorite",'
+                        + day_columns + ',"OpenHours") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,' + day_marks + ',?)',
                         (item.get("province"), item.get("city"), item.get("county"), item.get("sitename"),
                          item.get("zipcode"), item.get("jinrong"), item.get("address"), item.get("phone"),
                          item.get("time"), item.get("site_suffix"), item.get("update_time") or utc_now()[:10],
-                         uid, incoming_ts, None, item.get("latitude"), item.get("longitude"),
-                         item.get("geo_precision"), int(item.get("favorite") or 0)),
+                         uid, incoming_ts, None, int(item.get("favorite") or 0),
+                         *schedule.normalize_flags(item.get("open_days")), item.get("open_hours") or ""),
                     )
                     office_map[uid] = cursor.lastrowid
                     report["offices"]["added"] += 1
@@ -399,13 +411,15 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                 incoming_ts = _ts(item.get("updated_at"))
                 if local:
                     if incoming_ts > _ts(local["UpdatedAt"]):
+                        cards_value = (item.get("jing_cards") if "jing_cards" in item
+                                       else (local["JingCards"] or ""))
                         conn.execute(
                             'UPDATE "Postmark" SET "Status_ri"=?, "Note"=?, "Status_jing"=?, '
-                            '"JingInformation"=?, "Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, '
+                            '"JingInformation"=?, "JingCards"=?, "Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, '
                             '"UID"=COALESCE("UID", ?), "PostOfficeUID"=? WHERE "PostOfficeID"=?',
                             (int(item.get("status_ri") or 0), item.get("note"),
                              int(item.get("status_jing") or 0), item.get("jing_information"),
-                             item.get("update_time") or utc_now()[:10], incoming_ts,
+                             cards_value or "", item.get("update_time") or utc_now()[:10], incoming_ts,
                              item.get("deleted_at"), item.get("uid"), office_uid, office_id),
                         )
                         if item.get("deleted_at") and not local["DeletedAt"]:
@@ -420,10 +434,11 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                         continue
                     conn.execute(
                         'INSERT INTO "Postmark" '
-                        '("PostOfficeID","Status_ri","Note","Status_jing","JingInformation","Update_time",'
-                        '"UID","PostOfficeUID","UpdatedAt") VALUES (?,?,?,?,?,?,?,?,?)',
+                        '("PostOfficeID","Status_ri","Note","Status_jing","JingInformation","JingCards","Update_time",'
+                        '"UID","PostOfficeUID","UpdatedAt") VALUES (?,?,?,?,?,?,?,?,?,?)',
                         (office_id, int(item.get("status_ri") or 0), item.get("note"),
                          int(item.get("status_jing") or 0), item.get("jing_information"),
+                         item.get("jing_cards") or "",
                          item.get("update_time") or utc_now()[:10], item.get("uid"), office_uid, incoming_ts),
                     )
                     report["postmarks"]["added"] += 1
@@ -464,9 +479,15 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                         elif data is not None:
                             conn.execute(
                                 'UPDATE "Image" SET "img"=?, "SHA256"=?, "UpdatedAt"=?, "DeletedAt"=NULL, '
-                                '"PostOfficeID"=?, "PostOfficeUID"=? WHERE "ID"=?',
+                                '"PostOfficeID"=?, "PostOfficeUID"=?, "Name"=? WHERE "ID"=?',
                                 (data, hashlib.sha256(data).hexdigest(), incoming_ts,
-                                 office_id, office_uid, local["ID"]),
+                                 office_id, office_uid, (item.get("name") or "").strip() or None, local["ID"]),
+                            )
+                            report["images"]["updated"] += 1
+                        elif "name" in item:
+                            conn.execute(
+                                'UPDATE "Image" SET "Name"=?, "UpdatedAt"=? WHERE "ID"=?',
+                                ((item.get("name") or "").strip()[:80] or None, incoming_ts, local["ID"]),
                             )
                             report["images"]["updated"] += 1
                         else:
@@ -479,9 +500,11 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                         continue
                     conn.execute(
                         'INSERT INTO "Image" '
-                        '("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt","DeletedAt") VALUES (?,?,?,?,?,?,?)',
+                        '("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt","DeletedAt","Name") '
+                        'VALUES (?,?,?,?,?,?,?,?)',
                         (office_id, data, item.get("uid"), office_uid,
-                         hashlib.sha256(data).hexdigest(), incoming_ts, None),
+                         hashlib.sha256(data).hexdigest(), incoming_ts, None,
+                         (item.get("name") or "").strip()[:80] or None),
                     )
                     report["images"]["added"] += 1
 

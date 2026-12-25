@@ -22,10 +22,9 @@ data class Office(
     val statusJing: Int = 0,
     val note: String? = null,
     val jingInfo: String? = null,
-    val latitude: Double? = null,
-    val longitude: Double? = null,
-    val geoPrecision: String? = null,
-    val geocodedAt: String? = null,
+    val jingCards: String? = null,
+    val openDays: List<Int?> = Schedule.emptyFlags(),
+    val openHours: String? = null,
     val favorite: Boolean = false,
 ) {
     val region: String
@@ -33,7 +32,7 @@ data class Office(
 
     val isCompleted: Boolean get() = statusRi == 1 && (statusJing == 1 || statusJing == 2)
     val isPartial: Boolean get() = !isCompleted && (statusRi == 1 || statusJing == 1)
-    val hasGeo: Boolean get() = latitude != null && longitude != null
+    val openHoursText: String get() = Schedule.normalizeHours(openHours)
 }
 
 data class Postmark(
@@ -45,12 +44,14 @@ data class Postmark(
     val jingInfo: String?,
     val updatedAt: String?,
     val officeUid: String? = null,
+    val jingCards: String? = null,
 )
 
 data class ImageRecord(
     val id: Long,
     val uid: String?,
     val bytes: ByteArray,
+    val name: String? = null,
 )
 
 data class GalleryImage(
@@ -61,6 +62,7 @@ data class GalleryImage(
     val county: String?,
     val sitename: String?,
     val bitmap: Bitmap?,
+    val name: String? = null,
 ) {
     val region: String
         get() = listOfNotNull(province, city, county).filter { it.isNotBlank() }.joinToString(" ")
@@ -177,7 +179,9 @@ data class AchievementMetrics(
     val cities: Int = 0,
     val counties: Int = 0,
     val cityMaxCollected: Int = 0,
-    val located: Int = 0,
+    val namedImages: Int = 0,
+    val jingScenes: Int = 0,
+    val jingCards: Int = 0,
     val favorites: Int = 0,
     val images: Int = 0,
     val notes: Int = 0,
@@ -205,7 +209,8 @@ data class Coverage(
     val citiesCollected: Int,
     val countiesTotal: Int,
     val countiesCollected: Int,
-    val located: Int,
+    val hoursKnown: Int,
+    val scheduleKnown: Int,
     val offices: Int,
     val notes: Int,
     val favorites: Int,
@@ -242,22 +247,9 @@ data class DashboardData(
     val achievements: List<Achievement>,
     val logs: List<LogEntry>,
     val favorites: Int,
-    val located: Int,
+    val scheduleKnown: Int,
+    val hoursKnown: Int,
     val achievementSummary: AchievementSummary? = null,
     val streakCurrent: Int = 0,
     val activeDays: Int = 0,
 )
-
-data class GeoPoint(
-    val id: Long,
-    val uid: String,
-    val sitename: String,
-    val region: String,
-    val latitude: Double,
-    val longitude: Double,
-    val precision: String?,
-    val favorite: Boolean,
-    val completed: Boolean,
-)
-
-data class RegionArea(val name: String, val center: Pair<Double, Double>, val children: List<RegionArea> = emptyList())

@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Iterable, Optional
 
 from . import achievements as achievement_engine
+from . import schedule
 from .db import sha256_bytes, utc_now
 
 SORTS = {
@@ -121,7 +122,7 @@ def list_offices(conn: sqlite3.Connection, search: str = "", province: str = "",
 
 def get_office(conn: sqlite3.Connection, office_id: int) -> Optional[sqlite3.Row]:
     return conn.execute(
-        'SELECT p.*, pm."Status_ri", pm."Status_jing", pm."Note", pm."JingInformation" '
+        'SELECT p.*, pm."Status_ri", pm."Status_jing", pm."Note", pm."JingInformation", pm."JingCards" '
         'FROM "PostOfficeInformation" p '
         'LEFT JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL '
         'WHERE p."ID" = ? AND p."DeletedAt" IS NULL',
@@ -129,13 +130,38 @@ def get_office(conn: sqlite3.Connection, office_id: int) -> Optional[sqlite3.Row
     ).fetchone()
 
 
-def save_office(conn: sqlite3.Connection, office_id: int, values: Iterable[str]) -> None:
+def save_office(conn: sqlite3.Connection, office_id: int, values: Iterable[str],
+                open_days: Optional[list[int | None]] = None,
+                open_hours: Optional[str] = None) -> None:
     fields = list(values)
+    now = utc_now()
     conn.execute(
         'UPDATE "PostOfficeInformation" SET "Province" = ?, "City" = ?, "County" = ?, "Sitename" = ?, '
         '"SiteSuffix" = ?, "ZipCode" = ?, "Address" = ?, "Jinrong" = ?, "Phone" = ?, "Time" = ?, '
         '"Update_time" = ?, "UpdatedAt" = ? WHERE "ID" = ?',
-        fields + [date.today().isoformat(), utc_now(), office_id],
+        fields + [date.today().isoformat(), now, office_id],
+    )
+    if open_days is not None:
+        flags = schedule.normalize_flags(open_days)
+        assignments = ", ".join(f'"{column}" = ?' for column in schedule.DAY_COLUMNS)
+        conn.execute(
+            f'UPDATE "PostOfficeInformation" SET {assignments}, "OpenHours" = ? WHERE "ID" = ?',
+            [*flags, schedule.normalize_hours(open_hours), office_id],
+        )
+    conn.commit()
+
+
+def save_office_schedule(conn: sqlite3.Connection, office_id: int,
+                         open_days: list[int | None], open_hours: str = "") -> None:
+    """单独保存营业日程（编辑资料弹窗使用）。"""
+    flags = schedule.normalize_flags(open_days)
+    hours = schedule.normalize_hours(open_hours)
+    summary = schedule.summarize(flags, hours)
+    assignments = ", ".join(f'"{column}" = ?' for column in schedule.DAY_COLUMNS)
+    conn.execute(
+        f'UPDATE "PostOfficeInformation" SET {assignments}, "OpenHours" = ?, "Time" = ?, '
+        f'"Update_time" = ?, "UpdatedAt" = ? WHERE "ID" = ?',
+        [*flags, hours, summary, date.today().isoformat(), utc_now(), office_id],
     )
     conn.commit()
 
@@ -203,13 +229,21 @@ def ensure_postmark(conn: sqlite3.Connection, office_id: int) -> sqlite3.Row:
 
 
 def save_postmark(conn: sqlite3.Connection, office_id: int, status_ri: int, note: str,
-                  status_jing: int, jing_info: str) -> None:
+                  status_jing: int, jing_info: str, jing_cards: Optional[str] = None) -> None:
     ensure_postmark(conn, office_id)
-    conn.execute(
-        'UPDATE "Postmark" SET "Status_ri" = ?, "Note" = ?, "Status_jing" = ?, "JingInformation" = ?, '
-        '"Update_time" = ?, "UpdatedAt" = ? WHERE "PostOfficeID" = ?',
-        (status_ri, note, status_jing, jing_info, date.today().isoformat(), utc_now(), office_id),
-    )
+    now = utc_now()
+    if jing_cards is None:
+        conn.execute(
+            'UPDATE "Postmark" SET "Status_ri" = ?, "Note" = ?, "Status_jing" = ?, "JingInformation" = ?, '
+            '"Update_time" = ?, "UpdatedAt" = ? WHERE "PostOfficeID" = ?',
+            (status_ri, note, status_jing, jing_info, date.today().isoformat(), now, office_id),
+        )
+    else:
+        conn.execute(
+            'UPDATE "Postmark" SET "Status_ri" = ?, "Note" = ?, "Status_jing" = ?, "JingInformation" = ?, '
+            '"JingCards" = ?, "Update_time" = ?, "UpdatedAt" = ? WHERE "PostOfficeID" = ?',
+            (status_ri, note, status_jing, jing_info, jing_cards, date.today().isoformat(), now, office_id),
+        )
     conn.commit()
 
 
@@ -228,63 +262,9 @@ def set_favorite(conn: sqlite3.Connection, office_id: int, value: Optional[bool]
     return new_value
 
 
-def set_office_geo(conn: sqlite3.Connection, office_id: int, latitude: float, longitude: float,
-                   precision: str = "manual", touch: bool = True) -> None:
-    if touch:
-        conn.execute(
-            'UPDATE "PostOfficeInformation" SET "Latitude" = ?, "Longitude" = ?, "GeoPrecision" = ?, '
-            '"GeocodedAt" = ?, "UpdatedAt" = ? WHERE "ID" = ?',
-            (float(latitude), float(longitude), precision, utc_now(), utc_now(), office_id),
-        )
-    else:
-        conn.execute(
-            'UPDATE "PostOfficeInformation" SET "Latitude" = ?, "Longitude" = ?, "GeoPrecision" = ?, '
-            '"GeocodedAt" = ? WHERE "ID" = ?',
-            (float(latitude), float(longitude), precision, utc_now(), office_id),
-        )
-    conn.commit()
-
-
-def clear_office_geo(conn: sqlite3.Connection, office_id: int) -> None:
-    conn.execute(
-        'UPDATE "PostOfficeInformation" SET "Latitude" = NULL, "Longitude" = NULL, '
-        '"GeoPrecision" = NULL, "GeocodedAt" = NULL WHERE "ID" = ?',
-        (office_id,),
-    )
-    conn.commit()
-
-
-def geo_counts(conn: sqlite3.Connection) -> dict:
-    row = conn.execute(
-        'SELECT COUNT(*), SUM(CASE WHEN "Latitude" IS NOT NULL AND "Longitude" IS NOT NULL THEN 1 ELSE 0 END) '
-        'FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL'
-    ).fetchone()
-    total = row[0] or 0
-    ready = row[1] or 0
-    return {"with_coords": ready, "missing": total - ready, "total": total}
-
-
-def list_map_points(conn: sqlite3.Connection, search: str = "", province: str = "", city: str = "",
-                    county: str = "", status: str = "", favorite: bool = False,
-                    limit: int = 5000) -> list[sqlite3.Row]:
-    where, params = _filters(search, province, city, county, status, favorite)
-    where += ' AND p."Latitude" IS NOT NULL AND p."Longitude" IS NOT NULL'
-    sql = f'''
-        SELECT p."ID", p."UID", p."Province", p."City", p."County", p."Sitename", p."Address",
-               p."Latitude", p."Longitude", p."GeoPrecision", p."Favorite",
-               pm."Status_ri", pm."Status_jing"
-        FROM "PostOfficeInformation" p
-        LEFT JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
-        {where}
-        ORDER BY p."ID"
-        LIMIT ?
-    '''
-    return conn.execute(sql, params + [limit]).fetchall()
-
-
 def list_images(conn: sqlite3.Connection, office_id: int) -> list[sqlite3.Row]:
     return conn.execute(
-        'SELECT "ID", "img", "UID" FROM "Image" '
+        'SELECT "ID", "img", "UID", "Name", "UpdatedAt" FROM "Image" '
         'WHERE "PostOfficeID" = ? AND "DeletedAt" IS NULL AND "img" IS NOT NULL ORDER BY "ID"',
         (office_id,),
     ).fetchall()
@@ -292,22 +272,33 @@ def list_images(conn: sqlite3.Connection, office_id: int) -> list[sqlite3.Row]:
 
 def get_image(conn: sqlite3.Connection, image_id: int) -> Optional[sqlite3.Row]:
     return conn.execute(
-        'SELECT "ID", "img" FROM "Image" WHERE "ID" = ? AND "DeletedAt" IS NULL', (image_id,)
+        'SELECT "ID", "img", "Name" FROM "Image" WHERE "ID" = ? AND "DeletedAt" IS NULL', (image_id,)
     ).fetchone()
 
 
-def add_image(conn: sqlite3.Connection, office_id: int, data: bytes) -> int:
+def add_image(conn: sqlite3.Connection, office_id: int, data: bytes, name: str = "") -> int:
     office = conn.execute(
         'SELECT "UID" FROM "PostOfficeInformation" WHERE "ID" = ?', (office_id,)
     ).fetchone()
+    clean_name = " ".join(str(name or "").split())[:80]
     cursor = conn.execute(
-        'INSERT INTO "Image" ("PostOfficeID", "img", "UID", "PostOfficeUID", "SHA256", "UpdatedAt") '
-        'VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT INTO "Image" ("PostOfficeID", "img", "UID", "PostOfficeUID", "SHA256", "UpdatedAt", "Name") '
+        'VALUES (?, ?, ?, ?, ?, ?, ?)',
         (office_id, data, uuid.uuid4().hex, office["UID"] if office else None,
-         sha256_bytes(data), utc_now()),
+         sha256_bytes(data), utc_now(), clean_name or None),
     )
     conn.commit()
     return cursor.lastrowid
+
+
+def rename_image(conn: sqlite3.Connection, image_id: int, name: str) -> bool:
+    clean_name = " ".join(str(name or "").split())[:80]
+    cursor = conn.execute(
+        'UPDATE "Image" SET "Name" = ?, "UpdatedAt" = ? WHERE "ID" = ? AND "DeletedAt" IS NULL',
+        (clean_name or None, utc_now(), image_id),
+    )
+    conn.commit()
+    return cursor.rowcount > 0
 
 
 def delete_image(conn: sqlite3.Connection, image_id: int) -> None:
@@ -411,21 +402,21 @@ def gallery_count(conn: sqlite3.Connection, search: str = "") -> int:
     params: list = []
     if search:
         sql += (' AND (p."Sitename" LIKE ? OR p."County" LIKE ? OR p."City" LIKE ? '
-                'OR p."Province" LIKE ? OR i."UID" LIKE ?)')
-        params.extend([f"%{search.strip()}%"] * 5)
+                'OR p."Province" LIKE ? OR i."UID" LIKE ? OR i."Name" LIKE ?)')
+        params.extend([f"%{search.strip()}%"] * 6)
     return conn.execute(sql, params).fetchone()[0]
 
 
 def gallery_page(conn: sqlite3.Connection, limit: int, offset: int, search: str = "") -> list[sqlite3.Row]:
-    sql = '''SELECT i."ID", i."img", p."ID" AS post_id, p."Province", p."City", p."County", p."Sitename"
+    sql = '''SELECT i."ID", i."img", i."Name", p."ID" AS post_id, p."Province", p."City", p."County", p."Sitename"
            FROM "Image" i
            JOIN "PostOfficeInformation" p ON i."PostOfficeID" = p."ID"
            WHERE p."DeletedAt" IS NULL AND i."DeletedAt" IS NULL AND i."img" IS NOT NULL'''
     params: list = []
     if search:
         sql += (' AND (p."Sitename" LIKE ? OR p."County" LIKE ? OR p."City" LIKE ? '
-                'OR p."Province" LIKE ? OR i."UID" LIKE ?)')
-        params.extend([f"%{search.strip()}%"] * 5)
+                'OR p."Province" LIKE ? OR i."UID" LIKE ? OR i."Name" LIKE ?)')
+        params.extend([f"%{search.strip()}%"] * 6)
     sql += ' ORDER BY i."ID" DESC LIMIT ? OFFSET ?'
     params.extend([limit, offset])
     return conn.execute(sql, params).fetchall()
@@ -632,8 +623,12 @@ def stats_overview(conn: sqlite3.Connection) -> dict:
         count = sum(1 for p in provinces if low <= p["rate"] <= high)
         province_buckets.append({"label": label, "count": count})
 
-    located = conn.execute(
-        'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND "Latitude" IS NOT NULL AND "Longitude" IS NOT NULL'
+    hours_known = conn.execute(
+        '''SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND TRIM(COALESCE("OpenHours", '')) != '' '''
+    ).fetchone()[0] or 0
+    schedule_known = conn.execute(
+        'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND '
+        '("OpenMon" IS NOT NULL OR "OpenSun" IS NOT NULL)'
     ).fetchone()[0] or 0
     try:
         counties_total = conn.execute(
@@ -688,7 +683,7 @@ def stats_overview(conn: sqlite3.Connection) -> dict:
             "provinces_cleared": sum(1 for p in provinces if p["total"] > 0 and p["completed"] == p["total"]),
             "cities_total": cities_total, "cities_collected": collected_cities,
             "counties_total": counties_total, "counties_collected": collected_counties,
-            "located": located, "offices": completion["total"],
+            "hours_known": hours_known, "schedule_known": schedule_known, "offices": completion["total"],
             "notes": notes,
             "favorites": conn.execute(
                 'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND COALESCE("Favorite",0) = 1'
@@ -700,7 +695,13 @@ def stats_overview(conn: sqlite3.Connection) -> dict:
 def dashboard_stats(conn: sqlite3.Connection) -> dict:
     completion = completion_data(conn)
     counts = database_counts(conn)
-    geo = geo_counts(conn)
+    schedule_stats = {
+        "with_days": conn.execute(
+            'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND '
+            '("OpenMon" IS NOT NULL OR "OpenSun" IS NOT NULL)'
+        ).fetchone()[0] or 0,
+        "total": completion["total"],
+    }
     favorites = conn.execute(
         'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL AND COALESCE("Favorite", 0) = 1'
     ).fetchone()[0]
@@ -715,7 +716,7 @@ def dashboard_stats(conn: sqlite3.Connection) -> dict:
         },
         "provinces": province_progress(conn),
         "favorites": favorites,
-        "geo": geo,
+        "schedule": schedule_stats,
         "achievements": summary["items"],
         "achievement_summary": summary,
         "logs": [dict(row) for row in list_logs(conn, 12)],

@@ -10,7 +10,7 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FluentIcon, LineE
                             PrimaryPushButton, ProgressBar, PushButton, SpinBox, StrongBodyLabel,
                             SwitchButton)
 
-from .. import geo, official, repo
+from .. import regions, official, repo
 from ..context import AppContext
 from . import theme, widgets
 from .widgets import PageHeader, PillLabel, SurfaceCard, card_title
@@ -251,8 +251,8 @@ class UpdatePage(QWidget):
         finally:
             conn.close()
         self._imported_provinces = imported_provinces
-        regions = geo.regions_data().get("provinces", [])
-        for province in regions:
+        province_items = regions.regions_data().get("provinces", [])
+        for province in province_items:
             name = province["name"]
             top = QTreeWidgetItem([name + ("" if name in imported_provinces else "（未导入）")])
             top.setData(0, Qt.ItemDataRole.UserRole, name)
@@ -278,7 +278,7 @@ class UpdatePage(QWidget):
                     child.setCheckState(0, Qt.CheckState.Unchecked)
                     top.addChild(child)
         # 数据库里有但省市区数据里没有的省份，也列出来
-        known = {p["name"] for p in regions}
+        known = {p["name"] for p in province_items}
         for province in sorted(imported_provinces - known):
             top = QTreeWidgetItem([province])
             top.setData(0, Qt.ItemDataRole.UserRole, province)

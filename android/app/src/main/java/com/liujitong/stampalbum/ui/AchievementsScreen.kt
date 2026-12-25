@@ -128,10 +128,19 @@ fun AchievementsScreen(repo: Repository, version: Int, onBack: () -> Unit) {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             s.upcoming.take(4).forEach { item ->
-                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Text("${item.icon} ${item.title} · ${item.tierLabel}", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                    Text("${item.description}（${fmtValue(item)}）", fontSize = 11.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("${item.icon} ${item.title} · ${item.tierLabel}",
+                                            fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f))
+                                        Text(fmtValue(item), fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1)
+                                    }
+                                    Text(item.description, fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     LinearProgressIndicator(
                                         progress = { item.progress },
                                         modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
@@ -158,12 +167,16 @@ fun AchievementsScreen(repo: Repository, version: Int, onBack: () -> Unit) {
                 }
             }
             item { SectionTitle("成就墙", "显示 ${filtered.size} / ${s.total} 项") }
-            val grouped = filtered.chunked(2)
-            items(grouped.size) { rowIndex ->
-                val rowItems = grouped[rowIndex]
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rowItems.forEach { item -> AchievementCard(item, Modifier.weight(1f)) }
-                    if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+            if (filtered.isEmpty()) {
+                item { EmptyHint("没有符合条件的成就，试试切换分类或状态") }
+            } else {
+                val grouped = filtered.chunked(2)
+                items(grouped.size) { rowIndex ->
+                    val rowItems = grouped[rowIndex]
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        rowItems.forEach { item -> AchievementCard(item, Modifier.weight(1f)) }
+                        if (rowItems.size == 1) Spacer(Modifier.weight(1f))
+                    }
                 }
             }
             item { Spacer(Modifier.height(16.dp)) }
@@ -219,8 +232,8 @@ private fun AchievementCard(item: Achievement, modifier: Modifier = Modifier) {
         item.tier == 3 -> MaterialTheme.colorScheme.secondaryContainer
         else -> MaterialTheme.colorScheme.primaryContainer
     }
-    Card(modifier, colors = CardDefaults.cardColors(containerColor = container)) {
-        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Card(modifier.height(182.dp), colors = CardDefaults.cardColors(containerColor = container)) {
+        Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(item.icon, fontSize = 22.sp)
                 Spacer(Modifier.padding(3.dp))
@@ -228,22 +241,32 @@ private fun AchievementCard(item: Achievement, modifier: Modifier = Modifier) {
                     Text(item.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${item.categoryLabel} · ${item.tierLabel} · ${item.points}分",
-                        fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (unlocked) Text("✓", fontSize = 16.sp, color = MaterialTheme.colorScheme.primary,
                     fontWeight = FontWeight.Bold)
             }
             if (item.secret && !unlocked) {
-                Text("隐藏成就 · 达成后揭晓", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("隐藏成就 · 达成后揭晓", fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f))
             } else {
                 Text(item.description, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    maxLines = 3, minLines = 3, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.height(48.dp))
+                Spacer(Modifier.weight(1f))
                 LinearProgressIndicator(
                     progress = { item.progress },
                     modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
                 )
-                Text(fmtValue(item) + if (unlocked) " · 已达成" else "", fontSize = 10.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(fmtValue(item), fontSize = 10.sp, maxLines = 1,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f))
+                    if (unlocked) Text("已达成", fontSize = 10.sp, maxLines = 1,
+                        color = MaterialTheme.colorScheme.primary)
+                }
             }
         }
     }

@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from . import scenes
+
 from datetime import date, datetime, timedelta, timezone
 
 TIER_LABELS = {1: "铜", 2: "银", 3: "金", 4: "铂金", 5: "传说"}
@@ -85,7 +87,7 @@ def _collect_metrics(conn) -> dict:
                   SUM(CASE WHEN COALESCE(pm."Status_ri",0)=1 AND COALESCE(pm."Status_jing",0) IN (1,2) THEN 1 ELSE 0 END) AS completed,
                   SUM(CASE WHEN NOT (COALESCE(pm."Status_ri",0)=1 AND COALESCE(pm."Status_jing",0) IN (1,2))
                             AND (COALESCE(pm."Status_ri",0)=1 OR COALESCE(pm."Status_jing",0)=1) THEN 1 ELSE 0 END) AS partial,
-                  SUM(CASE WHEN p."Latitude" IS NOT NULL AND p."Longitude" IS NOT NULL THEN 1 ELSE 0 END) AS located
+                  0 AS located
            FROM "PostOfficeInformation" p
            LEFT JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
            WHERE p."DeletedAt" IS NULL'''
@@ -95,7 +97,26 @@ def _collect_metrics(conn) -> dict:
     m["jing_done"] = row["jing_done"] or 0
     m["completed"] = row["completed"] or 0
     m["partial"] = row["partial"] or 0
-    m["located"] = row["located"] or 0
+    m["named_images"] = conn.execute(
+        '''SELECT COUNT(*) FROM "Image" img JOIN "PostOfficeInformation" p ON p."ID" = img."PostOfficeID"
+           WHERE p."DeletedAt" IS NULL AND (img."DeletedAt" IS NULL OR img."DeletedAt" = '')
+             AND TRIM(COALESCE(img."Name",'')) != '' '''
+    ).fetchone()[0] or 0
+    scene_names: set[str] = set()
+    named_cards = 0
+    try:
+        for jr in conn.execute(
+            '''SELECT pm."JingInformation", pm."JingCards" FROM "Postmark" pm
+               JOIN "PostOfficeInformation" p ON p."ID" = pm."PostOfficeID"
+               WHERE p."DeletedAt" IS NULL AND pm."DeletedAt" IS NULL'''
+        ):
+            for scene in scenes.parse_scenes(jr["JingInformation"]):
+                scene_names.add(scene["name"])
+            named_cards += len(scenes.parse_cards(jr["JingCards"]))
+    except Exception:
+        pass
+    m["jing_scenes"] = len(scene_names)
+    m["jing_cards"] = named_cards
     m["total_collected"] = m["ri_done"] + m["jing_done"]
     m["rate"] = round(m["completed"] / m["offices"] * 100, 1) if m["offices"] else 0.0
 
@@ -303,10 +324,10 @@ SPECS = [
     ("note100", "curation", 3, "邮戳手记", "为 100 个邮戳写下备注", "notes", 100, "枚", "📔", False),
     ("jinginfo10", "curation", 1, "景戳有记", "记录 10 枚风景戳的图案信息", "jing_notes", 10, "枚", "🏞️", False),
     ("jinginfo50", "curation", 2, "景戳图鉴", "记录 50 枚风景戳的图案信息", "jing_notes", 50, "枚", "📗", False),
-    ("map50", "curation", 2, "地图行者", "为 50 个网点完成地图定位", "located", 50, "个", "🗺️", False),
-    ("map200", "curation", 3, "地图达人", "为 200 个网点完成地图定位", "located", 200, "个", "📍", False),
-    ("map500", "curation", 4, "地图收藏家", "为 500 个网点完成地图定位", "located", 500, "个", "🧭", False),
-    ("map1000", "curation", 5, "地图大师", "为 1000 个网点完成地图定位", "located", 1000, "个", "🛰️", False),
+    ("jingscene25", "curation", 2, "景图图鉴", "累计记录 25 种风景戳图案", "jing_scenes", 25, "种", "🏞️", False),
+    ("jingscene100", "curation", 3, "百景入册", "累计记录 100 种风景戳图案", "jing_scenes", 100, "种", "🌄", False),
+    ("cardname10", "curation", 3, "戳卡有名", "为 10 种景图填写对应戳卡名称", "jing_cards", 10, "种", "🏷️", False),
+    ("namedimg20", "curation", 4, "名归其位", "为 20 张上传图片设置自定义名称", "named_images", 20, "张", "📝", False),
     ("backup1", "curation", 1, "未雨绸缪", "完成 1 次数据库备份", "backup_logs", 1, "次", "💾", False),
     ("backup5", "curation", 2, "备份习惯", "完成 5 次数据库备份", "backup_logs", 5, "次", "🧳", False),
     ("sync5", "curation", 1, "同步达人", "完成 5 次多端同步或局域网互传", "sync_logs", 5, "次", "🔄", False),

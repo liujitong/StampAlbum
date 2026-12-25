@@ -14,7 +14,7 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
 
     companion object {
         const val DB_NAME = "Post.db"
-        const val VERSION = 3
+        const val VERSION = 4
         private val ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
             .withZone(ZoneOffset.UTC)
 
@@ -116,20 +116,21 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
         add("PostOfficeInformation", "UID", "TEXT")
         add("PostOfficeInformation", "UpdatedAt", "TEXT")
         add("PostOfficeInformation", "DeletedAt", "TEXT")
-        add("PostOfficeInformation", "Latitude", "REAL")
-        add("PostOfficeInformation", "Longitude", "REAL")
-        add("PostOfficeInformation", "GeoPrecision", "TEXT")
-        add("PostOfficeInformation", "GeocodedAt", "TEXT")
         add("PostOfficeInformation", "Favorite", "INTEGER NOT NULL DEFAULT 0")
+        // v3.2：周一至周日营业标记 + 官方营业时间（旧库历史扩展列原样保留，不再读写）
+        Schedule.DAY_COLUMNS.forEach { add("PostOfficeInformation", it, "INTEGER") }
+        add("PostOfficeInformation", "OpenHours", "TEXT")
         add("Postmark", "UID", "TEXT")
         add("Postmark", "PostOfficeUID", "TEXT")
         add("Postmark", "UpdatedAt", "TEXT")
         add("Postmark", "DeletedAt", "TEXT")
+        add("Postmark", "JingCards", "TEXT")
         add("Image", "UID", "TEXT")
         add("Image", "PostOfficeUID", "TEXT")
         add("Image", "SHA256", "TEXT")
         add("Image", "UpdatedAt", "TEXT")
         add("Image", "DeletedAt", "TEXT")
+        add("Image", "Name", "TEXT")
     }
 
     private fun ensureIndexes(db: SQLiteDatabase) {
@@ -218,6 +219,47 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
                 db.execSQL(
                     "UPDATE Image SET UID=?, PostOfficeUID=?, SHA256=?, UpdatedAt=? WHERE ID=?",
                     arrayOf(uid, officeUid, sha, updated, c.getLong(0))
+                )
+            }
+        }
+        backfillSchedules(db, now)
+    }
+
+    /** 旧库把营业日程写在 Time 文本中（如“周一营业；周六不营业”），升级时自动回填 7 天标记或营业时间，保留原文。 */
+    private fun backfillSchedules(db: SQLiteDatabase, now: String) {
+        val flagsExpr = Schedule.DAY_COLUMNS.joinToString(", ") { "\"$it\"" }
+        val updates = mutableListOf<Triple<Long, List<Int?>?, String>>()
+        db.rawQuery("SELECT ID, Time, OpenHours, $flagsExpr FROM PostOfficeInformation", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(0)
+                val time = c.getString(1)
+                val hours = c.getString(2)?.trim().orEmpty()
+                val flags = (0 until 7).map { i -> if (c.isNull(3 + i)) null else c.getInt(3 + i) }
+                if (!Schedule.flagsKnown(flags)) {
+                    val parsed = Schedule.parseFlagsFromText(time)
+                    if (Schedule.flagsKnown(parsed)) {
+                        updates.add(Triple(id, parsed, hours))
+                    } else if (hours.isBlank() && !time.isNullOrBlank() && time.trim() != "未知") {
+                        updates.add(Triple(id, null, time.trim()))
+                    }
+                }
+            }
+        }
+        updates.forEach { (id, flags, hours) ->
+            if (flags != null) {
+                val args = mutableListOf<Any?>()
+                Schedule.DAY_COLUMNS.forEachIndexed { index, _ -> args.add(flags[index]) }
+                args.add(hours); args.add(now); args.add(id)
+                db.execSQL(
+                    "UPDATE PostOfficeInformation SET " +
+                        Schedule.DAY_COLUMNS.joinToString(", ") { "\"$it\"=?" } +
+                        ", OpenHours=?, UpdatedAt=? WHERE ID=?",
+                    args.toTypedArray()
+                )
+            } else {
+                db.execSQL(
+                    "UPDATE PostOfficeInformation SET OpenHours=?, UpdatedAt=? WHERE ID=?",
+                    arrayOf(hours, now, id)
                 )
             }
         }

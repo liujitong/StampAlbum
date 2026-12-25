@@ -13,7 +13,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.List
-import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.EmojiEvents
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.Icon
@@ -31,7 +31,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import com.liujitong.stampalbum.data.Geo
 import com.liujitong.stampalbum.data.Repository
 import com.liujitong.stampalbum.data.StampDb
 import com.liujitong.stampalbum.data.SyncManager
@@ -40,7 +39,6 @@ import com.liujitong.stampalbum.data.UpdateScheduler
 import com.liujitong.stampalbum.ui.AchievementsScreen
 import com.liujitong.stampalbum.ui.DashboardScreen
 import com.liujitong.stampalbum.ui.GalleryScreen
-import com.liujitong.stampalbum.ui.MapScreen
 import com.liujitong.stampalbum.ui.OfficeDetailScreen
 import com.liujitong.stampalbum.ui.OfficesScreen
 import com.liujitong.stampalbum.ui.SettingsScreen
@@ -73,9 +71,8 @@ class MainActivity : ComponentActivity() {
                 val sync = remember { SyncManager(db, repo) }
                 var version by remember { mutableIntStateOf(0) }
                 LaunchedEffect(Unit) {
-                    // 预热行政区划数据；恢复被中断的更新状态；安排月度定时；到点自动更新
+                    // 恢复被中断的更新状态；安排月度定时；到点自动更新
                     withContext(Dispatchers.IO) {
-                        runCatching { Geo.ensureLoaded(context.applicationContext) }
                         runCatching {
                             UpdateManager.load(context.applicationContext, repo)
                             UpdateScheduler.scheduleNext(context.applicationContext)
@@ -145,7 +142,7 @@ private fun StampAlbumApp(
                 val items = listOf(
                     Triple("工作台", Icons.Outlined.Home, 0),
                     Triple("网点", Icons.Outlined.List, 1),
-                    Triple("地图", Icons.Outlined.Map, 2),
+                    Triple("成就", Icons.Outlined.EmojiEvents, 2),
                     Triple("同步", Icons.Outlined.Sync, 3),
                     Triple("设置", Icons.Outlined.Settings, 4),
                 )
@@ -176,10 +173,7 @@ private fun StampAlbumApp(
                     repo, version, onOpen = { detailId = it }, onChanged = onChanged,
                     onOpenUpdate = { sub = "update" },
                 )
-                2 -> MapScreen(
-                    repo = repo, version = version,
-                    onOpenOffice = { detailId = it }, onChanged = onChanged,
-                )
+                2 -> AchievementsScreen(repo, version, onBack = { tab = 0 })
                 3 -> SyncScreen(sync, repo, version, onChanged)
                 else -> SettingsScreen(
                     repo = repo, themeMode = themeMode, onThemeMode = onThemeMode, version = version,

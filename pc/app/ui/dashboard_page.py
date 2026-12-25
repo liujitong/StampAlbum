@@ -64,7 +64,7 @@ class DashboardPage(QWidget):
         self.welcome_label.setStyleSheet("color: rgba(255,255,255,0.82); font-size: 13px; background: transparent;")
         self.hero_title = QLabel("邮戳收藏工作台")
         self.hero_title.setStyleSheet("color: white; font-size: 30px; font-weight: 700; background: transparent;")
-        self.hero_sub = QLabel("把走过的邮局，盖成一本看得见的地图。")
+        self.hero_sub = QLabel("把走过的邮局，盖成一本看得见的集邮册。")
         self.hero_sub.setStyleSheet("color: rgba(255,255,255,0.78); font-size: 13px; background: transparent;")
         left.addWidget(self.welcome_label)
         left.addWidget(self.hero_title)
@@ -78,7 +78,7 @@ class DashboardPage(QWidget):
             "QPushButton{background:white; color:#123B30; border:none; border-radius:8px;"
             "padding:8px 16px; font-weight:600;} QPushButton:hover{background:#E9F5F0;}")
         self.btn_update.clicked.connect(lambda: ctx.navigate("update"))
-        for text, key, icon in (("局域网互传", "sync", FluentIcon.WIFI), ("打开邮戳地图", "map", FluentIcon.GLOBE)):
+        for text, key, icon in (("局域网互传", "sync", FluentIcon.WIFI), ("戳卡画廊", "gallery", FluentIcon.PHOTO)):
             btn = QPushButton(text)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(
@@ -141,16 +141,16 @@ class DashboardPage(QWidget):
             breakdown.addLayout(row)
             self.breakdown_labels[key] = (dot, value)
         breakdown.addStretch(1)
-        self.geo_caption = CaptionLabel("地图定位：—")
-        breakdown.addWidget(self.geo_caption)
+        self.schedule_caption = CaptionLabel("营业日程：—")
+        breakdown.addWidget(self.schedule_caption)
         self.favorite_caption = CaptionLabel("想去清单：—")
         breakdown.addWidget(self.favorite_caption)
         ring_row.addLayout(breakdown, 1)
         self.overall_card.body.addLayout(ring_row)
-        geo_row = QHBoxLayout()
-        self.geo_bar = MiniBar(0)
-        geo_row.addWidget(self.geo_bar, 1)
-        self.overall_card.body.addLayout(geo_row)
+        schedule_row = QHBoxLayout()
+        self.schedule_bar = MiniBar(0)
+        schedule_row.addWidget(self.schedule_bar, 1)
+        self.overall_card.body.addLayout(schedule_row)
         progress_row.addWidget(self.overall_card, 5)
 
         self.province_card = SurfaceCard()
@@ -223,8 +223,8 @@ class DashboardPage(QWidget):
         counts = stats["counts"]
         pm = stats["postmark"]
         comp = stats["completion"]
-        geo = stats["geo"]
-        self.welcome_label.setText(f"{_greeting()} · {self.ctx.device_name()} · 把走过的邮局，盖成一本看得见的地图")
+        schedule_info = stats["schedule"]
+        self.welcome_label.setText(f"{_greeting()} · {self.ctx.device_name()} · 把走过的邮局，盖成一本看得见的集邮册")
 
         total_collected = pm["ri_done"] + pm["jing_done"]
         self.hero_rate.setText(f"{comp['rate']:.0f}%")
@@ -234,7 +234,6 @@ class DashboardPage(QWidget):
         else:
             self.hero_sub.setText("提示：在「官网数据更新」里可设置每月自动同步全国网点")
 
-        located_rate = (geo["with_coords"] / geo["total"] * 100) if geo["total"] else 0
         self.card_offices.set_value(f"{counts['offices']:,}", f"覆盖 {len(stats['provinces'])} 个省级行政区")
         self.card_ri.set_value(f"{pm['ri_done']:,}", f"待收集 {pm['ri_todo']:,} 个网点")
         self.card_jing.set_value(f"{pm['jing_done']:,}", f"本局无景戳 {pm['jing_none']:,} 个")
@@ -245,9 +244,10 @@ class DashboardPage(QWidget):
         self.ring.set_value(comp["rate"], "综合完成")
         for key, (dot, value) in self.breakdown_labels.items():
             value.setText(f"{comp[key]:,}")
-        self.geo_caption.setText(f"地图定位：{geo['with_coords']:,} / {geo['total']:,}（{located_rate:.0f}%）")
+        schedule_rate = (schedule_info["with_days"] / schedule_info["total"] * 100) if schedule_info["total"] else 0
+        self.schedule_caption.setText(f"营业日程：{schedule_info['with_days']:,} / {schedule_info['total']:,}（{schedule_rate:.0f}%）")
         self.favorite_caption.setText(f"想去清单：{stats['favorites']:,} 个网点收藏待跑")
-        self.geo_bar.set_value(geo["with_coords"] / geo["total"] if geo["total"] else 0)
+        self.schedule_bar.set_value(schedule_info["with_days"] / schedule_info["total"] if schedule_info["total"] else 0)
 
         # 省份进度前 6
         while self.province_rows_layout.count():

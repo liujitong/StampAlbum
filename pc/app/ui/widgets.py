@@ -576,8 +576,3 @@ def format_time(ts: str) -> str:
         return moment.strftime("%Y-%m-%d %H:%M")
     except Exception:
         return ts[:16].replace("T", " ")
-
-
-def precision_label(precision: str | None) -> str:
-    return {"exact": "精确", "county": "区县近似", "city": "城市近似", "province": "省份近似",
-            "manual": "手动标注"}.get(precision or "", "未定位")

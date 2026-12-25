@@ -12,6 +12,8 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.time.LocalDate
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -124,25 +126,31 @@ object LanClient {
         return JSONObject(String(bytes, Charsets.UTF_8))
     }
 
-    private fun downloadImage(host: String, port: Int, token: String, uid: String): Pair<ByteArray, String> {
+    private fun header(headers: Map<String, String>, name: String): String =
+        headers.entries.firstOrNull { it.key.equals(name, true) }?.value?.trim() ?: ""
+
+    private fun downloadImage(host: String, port: Int, token: String, uid: String): Triple<ByteArray, String, String> {
         val (code, bytes, headers) = request("GET", "http://$host:$port/api/image/$uid", null,
             mapOf("X-Auth" to token), readTimeout = 120000)
         if (code !in 200..299) throw IllegalStateException(errorMessage(bytes, code))
-        val sha = headers.entries.firstOrNull { it.key.equals("X-Sha256", true) }?.value?.trim()
-            ?: headers.entries.firstOrNull { it.key.equals("x-sha256", true) }?.value?.trim() ?: ""
-        return bytes to sha
+        val sha = header(headers, "X-Sha256")
+        val rawName = header(headers, "X-Image-Name")
+        val name = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+        return Triple(bytes, sha, name)
     }
 
     private fun uploadImage(
         host: String, port: Int, token: String, uid: String, officeUid: String,
-        sha: String, updatedAt: String, bytes: ByteArray,
+        sha: String, updatedAt: String, name: String, bytes: ByteArray,
     ): String {
-        val (code, response, _) = request("POST", "http://$host:$port/api/image", bytes, mapOf(
+        val headers = mutableMapOf(
             "Content-Type" to "application/octet-stream",
             "X-Auth" to token, "X-Sign" to hmacHex(token, bytes),
             "X-Image-Uid" to uid, "X-Office-Uid" to officeUid,
             "X-Sha256" to sha, "X-Updated-At" to updatedAt,
-        ), readTimeout = 120000)
+        )
+        if (name.isNotBlank()) headers["X-Image-Name"] = URLEncoder.encode(name, "UTF-8")
+        val (code, response, _) = request("POST", "http://$host:$port/api/image", bytes, headers, readTimeout = 120000)
         if (code !in 200..299) throw IllegalStateException(errorMessage(response, code))
         return runCatching { JSONObject(String(response, Charsets.UTF_8)).optString("result") }.getOrDefault("added")
     }
@@ -150,13 +158,6 @@ object LanClient {
     private fun Cursor.text(column: String): String? {
         val index = getColumnIndex(column)
         return if (index < 0 || isNull(index)) null else getString(index)
-    }
-
-    private fun Cursor.doubleOrNull(column: String): Double? {
-        val index = getColumnIndex(column)
-        if (index < 0 || isNull(index)) return null
-        val v = getDouble(index)
-        return if (v == 0.0) null else v
     }
 
     private fun Cursor.intOr(column: String, fallback: Int): Int {
@@ -229,11 +230,20 @@ object LanClient {
                     put("Update_time", item.optString("update_time").ifBlank { today })
                     put("UpdatedAt", incomingTs)
                     if (deleted == null) putNull("DeletedAt") else put("DeletedAt", deleted)
-                    val lat = item.optDouble("latitude", Double.NaN); val lng = item.optDouble("longitude", Double.NaN)
-                    if (lat.isNaN()) putNull("Latitude") else put("Latitude", lat)
-                    if (lng.isNaN()) putNull("Longitude") else put("Longitude", lng)
-                    put("GeoPrecision", item.optString("geo_precision").takeIf { it.isNotBlank() })
                     put("Favorite", item.optInt("favorite", 0))
+                    if (item.has("open_hours")) put("OpenHours", item.optString("open_hours")) else if (local == null) putNull("OpenHours")
+                    if (item.has("open_days")) {
+                        val arr = item.optJSONArray("open_days")
+                        val flags = Schedule.emptyFlags().toMutableList()
+                        if (arr != null) for (i in 0 until minOf(7, arr.length())) {
+                            flags[i] = if (arr.isNull(i)) null else arr.optInt(i, -1).takeIf { it == 0 || it == 1 }
+                        }
+                        flags.forEachIndexed { i, flag ->
+                            if (flag == null) putNull(Schedule.DAY_COLUMNS[i]) else put(Schedule.DAY_COLUMNS[i], flag)
+                        }
+                    } else if (local == null) {
+                        Schedule.DAY_COLUMNS.forEach { putNull(it) }
+                    }
                 }
                 if (local == null) {
                     if (deleted == null && uid.isNotBlank()) {
@@ -280,6 +290,7 @@ object LanClient {
                     put("PostOfficeID", officeId)
                     put("Status_ri", item.optInt("status_ri")); put("Status_jing", item.optInt("status_jing"))
                     put("Note", item.optString("note")); put("JingInformation", item.optString("jing_information"))
+                    if (item.has("jing_cards")) put("JingCards", item.optString("jing_cards")) else if (local == null) put("JingCards", "")
                     put("Update_time", item.optString("update_time").ifBlank { today })
                     put("UpdatedAt", incomingTs); put("PostOfficeUID", officeUid)
                     if (item.optString("deleted_at").isNotBlank() && !item.isNull("deleted_at")) put("DeletedAt", item.optString("deleted_at")) else putNull("DeletedAt")
@@ -309,13 +320,22 @@ object LanClient {
                 val local = localImages[uid]
                 val remoteTs = ts(item.optString("updated_at"))
                 val remoteDeleted = item.optString("deleted_at").takeIf { !item.isNull("deleted_at") && it.isNotBlank() }
+                val remoteName = item.optString("name").trim().take(80)
                 when {
                     local == null && remoteDeleted == null && item.optBoolean("has_blob") -> downloadList.add(uid)
                     local != null && remoteDeleted != null && remoteTs > local.ts -> {
                         db.execSQL("UPDATE Image SET DeletedAt=?, UpdatedAt=?, img=NULL WHERE ID=?", arrayOf(remoteDeleted, remoteTs, local.id))
                     }
                     local != null && remoteDeleted == null && item.optBoolean("has_blob") &&
-                        (!local.hasBlob || remoteTs > local.ts) && (remoteTs >= local.ts || !local.hasBlob) -> downloadList.add(uid)
+                        (!local.hasBlob || remoteTs > local.ts) -> downloadList.add(uid)
+                    local != null && remoteDeleted == null && item.has("name") && remoteTs > local.ts -> {
+                        val values = ContentValues().apply {
+                            if (remoteName.isBlank()) putNull("Name") else put("Name", remoteName)
+                            put("UpdatedAt", remoteTs)
+                        }
+                        db.update("Image", values, "ID=?", arrayOf(local.id.toString()))
+                        pulled++
+                    }
                 }
             }
             db.setTransactionSuccessful()
@@ -327,7 +347,7 @@ object LanClient {
         for (uid in downloadList) {
             val item = remoteImages[uid] ?: continue
             progress("正在下载戳图 ${imagesDown + 1}/${downloadList.size}…")
-            val (bytes, headerSha) = downloadImage(host, port, token, uid)
+            val (bytes, headerSha, headerName) = downloadImage(host, port, token, uid)
             val expected = item.optString("sha256")
             val actual = StampDb.sha256(bytes)
             if ((expected.isNotBlank() && expected != actual) || (headerSha.isNotBlank() && headerSha != actual)) continue
@@ -336,9 +356,11 @@ object LanClient {
                 if (it.moveToFirst()) it.getLong(0) else null
             } ?: continue
             val existing = localImages[uid]
+            val imageName = (headerName.ifBlank { item.optString("name") }).trim().take(80)
             val values = ContentValues().apply {
                 put("PostOfficeID", officeId); put("PostOfficeUID", officeUid); put("img", bytes)
                 put("SHA256", actual); put("UpdatedAt", ts(item.optString("updated_at"))); putNull("DeletedAt")
+                if (imageName.isBlank()) putNull("Name") else put("Name", imageName)
             }
             if (existing == null && !uid.isBlank()) {
                 values.put("UID", uid)
@@ -370,9 +392,13 @@ object LanClient {
                     put("address", c.text("Address")); put("phone", c.text("Phone")); put("time", c.text("Time"))
                     put("site_suffix", c.text("SiteSuffix")); put("update_time", c.text("Update_time"))
                     put("updated_at", localTs); put("deleted_at", c.text("DeletedAt"))
-                    val lat = c.doubleOrNull("Latitude"); val lng = c.doubleOrNull("Longitude")
-                    put("latitude", lat ?: JSONObject.NULL); put("longitude", lng ?: JSONObject.NULL)
-                    put("geo_precision", c.text("GeoPrecision") ?: JSONObject.NULL)
+                    val days = JSONArray()
+                    Schedule.DAY_COLUMNS.forEach { col ->
+                        val idx = c.getColumnIndex(col)
+                        val flag = if (idx < 0 || c.isNull(idx)) null else c.getInt(idx)
+                        days.put(flag ?: JSONObject.NULL)
+                    }
+                    put("open_days", days); put("open_hours", c.text("OpenHours") ?: "")
                     put("favorite", c.intOr("Favorite", 0))
                 })
             }
@@ -393,37 +419,39 @@ object LanClient {
                     put("uid", c.text("UID") ?: StampDb.uuid()); put("office_uid", officeUid)
                     put("status_ri", c.intOr("Status_ri", 0)); put("status_jing", c.intOr("Status_jing", 0))
                     put("note", c.text("Note") ?: ""); put("jing_information", c.text("JingInformation") ?: "")
+                    put("jing_cards", c.text("JingCards") ?: "")
                     put("update_time", c.text("Update_time")); put("updated_at", localTs)
                     put("deleted_at", c.text("DeletedAt"))
                 })
             }
         }
-        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt, length(img) FROM Image ORDER BY ID", null).use { c ->
+        db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt, length(img), Name FROM Image ORDER BY ID", null).use { c ->
             while (c.moveToNext()) {
                 val uid = c.getString(1) ?: continue
                 val localTs = ts(c.getString(4))
                 val deleted = c.getString(5)
                 val hasBlob = (c.getLong(6) > 0) && deleted == null
+                val localName = (c.getString(7) ?: "").trim()
                 val remote = remoteImages[uid]
                 val remoteTs = ts(remote?.optString("updated_at"))
+                val remoteHasBlob = remote?.optBoolean("has_blob") == true
+                val remoteMissingBlob = hasBlob && (remote == null || !remoteHasBlob ||
+                    localTs > remoteTs || (localTs == remoteTs && localDevice > remoteDevice))
                 val needMeta = remote == null || localTs > remoteTs ||
-                    (localTs == remoteTs && remote?.optBoolean("has_blob") != hasBlob)
+                    (localTs == remoteTs && (remoteHasBlob != hasBlob || remote.optString("name") != localName)) ||
+                    remoteMissingBlob
                 if (needMeta) {
                     pushImages.put(JSONObject().apply {
                         put("uid", uid); put("office_uid", c.getString(2) ?: JSONObject.NULL)
                         put("sha256", c.getString(3) ?: ""); put("updated_at", localTs)
-                        put("deleted_at", deleted ?: JSONObject.NULL)
+                        put("deleted_at", deleted ?: JSONObject.NULL); put("name", localName)
                     })
                 }
-                if (hasBlob) {
-                    val remoteMissingBlob = remote == null || !remote.optBoolean("has_blob") ||
-                        localTs > remoteTs || (localTs == remoteTs && localDevice > remoteDevice)
-                    if (remoteMissingBlob) {
-                        liveImages.add(JSONObject().apply {
-                            put("uid", uid); put("office_uid", c.getString(2) ?: ""); put("sha", c.getString(3) ?: "")
-                            put("updated_at", localTs); put("row_id", c.getLong(0))
-                        })
-                    }
+                if (remoteMissingBlob) {
+                    liveImages.add(JSONObject().apply {
+                        put("uid", uid); put("office_uid", c.getString(2) ?: ""); put("sha", c.getString(3) ?: "")
+                        put("updated_at", localTs); put("row_id", c.getLong(0)); put("name", localName)
+                    })
                 }
             }
         }
@@ -444,7 +472,7 @@ object LanClient {
             val sha = StampDb.sha256(bytes)
             progress("正在上传戳图 $uploadIndex/$uploadTotal…")
             val result = uploadImage(host, port, token, uid, entry.optString("office_uid"), sha,
-                entry.optString("updated_at"), bytes)
+                entry.optString("updated_at"), entry.optString("name"), bytes)
             if (result == "added" || result == "updated") imagesUp++
         }
         runCatching { repo.addLog("lan", "局域网同步：从 $remoteName 拉取 $pulled 条，推送 $pushed 条，戳图下载 $imagesDown / 上传 $imagesUp") }

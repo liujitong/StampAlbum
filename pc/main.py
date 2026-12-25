@@ -1,7 +1,8 @@
-"""邮戳集邮册 PC 端入口（v3.0）。"""
+"""邮戳集邮册 PC 端入口（v3.2）。"""
 from __future__ import annotations
 
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 from app import backup
 from app.config import (APP_NAME, APP_VERSION, backups_dir, default_db_path, load_settings,
                         resource_path, save_settings, settings_path)
-from app.db import migrate
+from app.db import SCHEMA_VERSION, migrate
 from app.ui import theme
 from app.ui.main_window import MainWindow
 
@@ -67,6 +68,29 @@ def main() -> int:
         progress_dialog.setLabelText(f"{stage}… {current}/{total}")
         progress_dialog.setValue(int(current / total * 100) if total else 0)
         QApplication.processEvents()
+
+    # 旧库升级前强制做一份完整备份，保证任何迁移问题都可一键回退
+    pre_version = 0
+    if db_path.exists() and db_path.stat().st_size > 0:
+        try:
+            ro = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                pre_version = int(ro.execute("PRAGMA user_version").fetchone()[0])
+            finally:
+                ro.close()
+        except Exception:
+            pre_version = 0
+    if db_path.exists() and db_path.stat().st_size > 0 and pre_version < SCHEMA_VERSION:
+        try:
+            progress_dialog.setLabelText(f"升级数据库前自动备份（v{pre_version} → v{SCHEMA_VERSION}）…")
+            QApplication.processEvents()
+            pre_backup = backup.create_backup(db_path, backups_dir(), f"升级前v{pre_version}")
+            backup.prune_backups(backups_dir(), 16)
+            logging.warning("数据库升级前备份：%s", pre_backup)
+        except Exception as exc:  # noqa: BLE001
+            progress_dialog.close()
+            QMessageBox.critical(None, "升级前备份失败", f"为了保护原有数据，升级前需要先备份数据库，但备份失败：\n{exc}")
+            return 1
 
     try:
         report = migrate(db_path, progress)

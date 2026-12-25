@@ -7,6 +7,7 @@ import json
 
 import pytest
 import requests
+from urllib.parse import quote
 
 from app import db, lan, repo, sync
 from conftest import make_png
@@ -63,6 +64,9 @@ def test_snapshot_gzip_etag_and_image_download(server):
     payload = resp.json()
     assert payload["protocol"] == 2 and len(payload["offices"]) == 3
     assert len(payload["postmarks"]) == 3
+    assert "open_days" in payload["offices"][0] and "open_hours" in payload["offices"][0]
+    assert "jing_cards" in payload["postmarks"][0]
+    assert "name" in payload["images"][0]
     image_meta = [i for i in payload["images"] if i["has_blob"]]
     assert len(image_meta) == 1 and image_meta[0]["size"] > 0
 
@@ -87,10 +91,11 @@ def test_apply_requires_signature_and_respects_lww(server, seeded_db):
     client_device = "zzz-client-device"
     payload = {
         "device_id": client_device,
-        "offices": [{"uid": office["UID"], "favorite": 1, "updated_at": "2099-01-01T00:00:00.000Z"}],
+        "offices": [{"uid": office["UID"], "favorite": 1, "updated_at": "2099-01-01T00:00:00.000Z",
+                     "open_days": [1, 1, 1, 1, 1, 1, 0], "open_hours": "周一至周六 08:30-17:30"}],
         "postmarks": [{"uid": "pm-new-uid", "office_uid": office["UID"], "status_ri": 1, "note": "手机端",
-                       "status_jing": 1, "jing_information": "景戳", "update_time": "2026-12-23",
-                       "updated_at": "2099-01-01T00:00:00.000Z"}],
+                       "status_jing": 1, "jing_information": "景戳", "jing_cards": json.dumps({"景戳": "纪念戳卡"}, ensure_ascii=False),
+                       "update_time": "2026-12-23", "updated_at": "2099-01-01T00:00:00.000Z"}],
         "images": [],
     }
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -108,10 +113,12 @@ def test_apply_requires_signature_and_respects_lww(server, seeded_db):
     stats = resp.json()["stats"]
     assert stats["offices"]["updated"] == 1 and stats["postmarks"]["updated"] == 1
 
-    row = conn.execute('SELECT Favorite, UpdatedAt FROM PostOfficeInformation WHERE ID = ?', (office["ID"],)).fetchone()
-    assert row["Favorite"] == 1
-    pm = conn.execute('SELECT Note, Status_ri FROM Postmark WHERE PostOfficeID = ?', (office["ID"],)).fetchone()
+    row = conn.execute('SELECT Favorite, UpdatedAt, OpenMon, OpenSat, OpenSun, OpenHours FROM PostOfficeInformation WHERE ID = ?', (office["ID"],)).fetchone()
+    assert row["Favorite"] == 1 and row["OpenMon"] == 1 and row["OpenSat"] == 1 and row["OpenSun"] == 0
+    assert row["OpenHours"] == "周一至周六 08:30-17:30"
+    pm = conn.execute('SELECT Note, Status_ri, JingCards FROM Postmark WHERE PostOfficeID = ?', (office["ID"],)).fetchone()
     assert pm["Note"] == "手机端" and pm["Status_ri"] == 1
+    assert json.loads(pm["JingCards"]) == {"景戳": "纪念戳卡"}
 
     # 旧时间戳不会覆盖新数据
     stale = {"device_id": "stale-client", "offices": [{"uid": office["UID"], "favorite": 0,
@@ -136,6 +143,7 @@ def test_image_upload_with_checksum(server, seeded_db):
         "X-Auth": token, "X-Sign": lan.sign_body(token, data),
         "X-Image-Uid": "uploaded-image-0001", "X-Office-Uid": office["UID"],
         "X-Sha256": digest, "X-Updated-At": "2026-12-23T10:00:00.000Z",
+        "X-Image-Name": quote("日戳特写"),
     }
     resp = requests.post(server.base_url + "/api/image", data=data, headers=headers, timeout=5)
     assert resp.status_code == 200 and resp.json()["result"] == "added"
@@ -152,7 +160,19 @@ def test_image_upload_with_checksum(server, seeded_db):
     conn = db.connect(seeded_db)
     row = conn.execute('SELECT SHA256, img FROM Image WHERE UID = ?', ("uploaded-image-0001",)).fetchone()
     assert row["SHA256"] == digest and bytes(row["img"]) == data
-    assert conn.execute('SELECT Size, HasBlob FROM ImageMeta WHERE UID = ?', ("uploaded-image-0001",)).fetchone()[:] == (len(data), 1)
+    meta = conn.execute('SELECT Size, HasBlob, Name FROM ImageMeta WHERE UID = ?', ("uploaded-image-0001",)).fetchone()
+    assert meta[:2] == (len(data), 1) and meta["Name"] == "日戳特写"
+    conn.close()
+
+    # 只改名（同一图片内容）也能同步到对端
+    rename = dict(headers)
+    rename["X-Image-Name"] = quote("风景戳·断桥")
+    rename["X-Updated-At"] = "2026-12-23T10:05:00.000Z"
+    resp = requests.post(server.base_url + "/api/image", data=data, headers=rename, timeout=5)
+    assert resp.status_code == 200 and resp.json()["result"] == "updated"
+    conn = db.connect(seeded_db)
+    assert conn.execute('SELECT Name FROM Image WHERE UID = ?', ("uploaded-image-0001",)).fetchone()[0] == "风景戳·断桥"
+    assert conn.execute('SELECT Name FROM ImageMeta WHERE UID = ?', ("uploaded-image-0001",)).fetchone()[0] == "风景戳·断桥"
     conn.close()
 
 

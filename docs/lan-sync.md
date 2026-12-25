@@ -35,19 +35,24 @@ PC 端作为服务端（默认端口 8765），安卓端（或其他 PC）作为
 
 - 支持 `Accept-Encoding: gzip`（响应约数十 KB 到数 MB，按数据量而定）。
 - 响应带 `ETag`；客户端再次请求时带 `If-None-Match`，数据未变返回 `304 Not Modified`（零传输）。
-- 响应 JSON：
+- 响应 JSON（旧版接入方缺少 `open_days`/`open_hours`/`jing_cards`/`name` 字段时，合并端保留本机原值，不清空）：
 
 ```json
 {
-  "protocol": 2, "device_id": "...", "device_name": "...", "version": "3.0.0",
+  "protocol": 2, "device_id": "...", "device_name": "...", "version": "3.2.0",
   "offices":   [ { "uid", "province", "city", "county", "sitename", "zipcode", "jinrong",
                    "address", "phone", "time", "site_suffix", "update_time", "updated_at",
-                   "deleted_at", "latitude", "longitude", "geo_precision", "favorite" } ],
+                   "deleted_at", "favorite", "open_days": [1,1,1,1,1,0,null], "open_hours": "周一至周五 09:00-17:00" } ],
   "postmarks": [ { "uid", "office_uid", "status_ri", "note", "status_jing", "jing_information",
-                   "update_time", "updated_at", "deleted_at" } ],
-  "images":    [ { "uid", "office_uid", "sha256", "size", "updated_at", "deleted_at", "has_blob" } ]
+                   "jing_cards": "{\"黄山迎客松\":\"风景戳\"}", "update_time", "updated_at", "deleted_at" } ],
+  "images":    [ { "uid", "office_uid", "sha256", "size", "updated_at", "deleted_at", "has_blob", "name": "日戳" } ]
 }
 ```
+
+### 图片上传与改名
+
+- `POST /api/image` 仍以二进制上传，新增可选请求头 `X-Image-Name`（UTF-8 URL 编码，最长 80 字）；返回值 `result` 可为 `added` / `updated`，仅改名也会返回 `updated`。
+- `GET /api/image/<uid>` 响应头新增 `X-Image-Name`（UTF-8 URL 编码），客户端下载时同步恢复图片自定义名称。
 
 ## 4. 写入（智能合并）
 

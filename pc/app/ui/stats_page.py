@@ -105,7 +105,7 @@ class StatsPage(QWidget):
         self.overview_card.body.addWidget(card_title("覆盖与成就"))
         self.overview_labels: dict[str, StrongBodyLabel] = {}
         for key, text in (("provinces", "点亮省份"), ("cities", "到访城市"), ("counties", "到访区县"),
-                          ("located", "地图定位"), ("favorites", "想去清单"), ("notes", "手写备注")):
+                          ("hours", "营业时间已收录"), ("favorites", "想去清单"), ("notes", "手写备注")):
             row = QHBoxLayout()
             row.addWidget(BodyLabel(text), 1)
             value = StrongBodyLabel("—")
@@ -213,7 +213,7 @@ class StatsPage(QWidget):
         self.overview_labels["provinces"].setText(f"{cov['provinces_lit']} / {cov['provinces_total']} · 通关 {cov['provinces_cleared']}")
         self.overview_labels["cities"].setText(f"{cov['cities_collected']} / {cov['cities_total']}")
         self.overview_labels["counties"].setText(f"{cov['counties_collected']} / {cov['counties_total']}")
-        self.overview_labels["located"].setText(f"{cov['located']} / {cov['offices']}")
+        self.overview_labels["hours"].setText(f"{cov['hours_known']} / {cov['offices']}")
         self.overview_labels["favorites"].setText(f"{cov['favorites']}")
         self.overview_labels["notes"].setText(f"{cov['notes']}")
         summary = overview["achievements"]

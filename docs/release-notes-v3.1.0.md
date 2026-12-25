@@ -9,7 +9,7 @@
 
 ### 测试
 - PC pytest：49 项通过。
-- 安卓 JVM 单测：11 项通过（GeoMath 8 + AchievementEngine 3）。
+- 安卓 JVM 单测：11 项通过（历史版本；v3.2 起当前为 10 项）。
 - 安卓 release/debug APK、PC 单文件 exe 构建通过，并通过离屏启动冒烟测试。
 
 ### 校验文件

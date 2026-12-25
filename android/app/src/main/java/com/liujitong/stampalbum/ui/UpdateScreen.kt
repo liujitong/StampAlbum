@@ -50,7 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.liujitong.stampalbum.data.Geo
+import com.liujitong.stampalbum.data.Regions
 import com.liujitong.stampalbum.data.RegionProvince
 import com.liujitong.stampalbum.data.Repository
 import com.liujitong.stampalbum.data.UpdateJob
@@ -96,7 +96,7 @@ fun UpdateScreen(repo: Repository, onBack: () -> Unit, onChanged: () -> Unit, on
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
-            runCatching { Geo.provinces(context.applicationContext) }.getOrElse { emptyList() }
+            runCatching { Regions.provinces(context.applicationContext) }.getOrElse { emptyList() }
         }
         provinces = loaded
         withContext(Dispatchers.IO) {

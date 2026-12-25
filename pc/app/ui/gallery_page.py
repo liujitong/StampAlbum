@@ -70,7 +70,7 @@ class GalleryPage(QWidget):
         header = PageHeader("戳卡画廊", "收藏的每一张戳卡，都是跑戳路上的纪念")
         self.count_label = CaptionLabel("共 0 张")
         self.search_edit = SearchLineEdit()
-        self.search_edit.setPlaceholderText("按网点 / 区县 / 省份搜索戳卡")
+        self.search_edit.setPlaceholderText("按图片名称 / 网点 / 区县 / 省份搜索戳卡")
         self.search_edit.setMinimumWidth(220)
         self.search_edit.textChanged.connect(lambda _: self._search_timer.start())
         header.actions_layout.addWidget(self.search_edit)
@@ -128,8 +128,12 @@ class GalleryPage(QWidget):
         palette = theme.palette()
         for row in rows:
             data = bytes(row["img"]) if row["img"] is not None else b""
-            subtitle = " · ".join(x for x in (row["Province"], row["City"], row["County"]) if x)
-            card = GalleryCard(data, row["Sitename"] or "未命名网点", subtitle)
+            region = " · ".join(x for x in (row["Province"], row["City"], row["County"]) if x)
+            custom_name = (row["Name"] or "").strip()
+            site = row["Sitename"] or "未命名网点"
+            title = custom_name or site
+            subtitle = f"{site} · {region}" if custom_name and region else (region if not custom_name else site)
+            card = GalleryCard(data, title, subtitle)
             card.clicked.connect(lambda _=1, oid=row["post_id"], iid=row["ID"]: self._open_viewer(oid, iid))
             self.flow.addWidget(card)
             self._cards.append(card)
@@ -153,7 +157,8 @@ class GalleryPage(QWidget):
                 continue
             if row["ID"] == image_id:
                 start = len(payload)
-            payload.append((bytes(row["img"]), f"{name} · 戳图 {len(payload) + 1}"))
+            label = (row["Name"] or "").strip() or f"戳图 {len(payload) + 1}"
+            payload.append((bytes(row["img"]), f"{name} · {label}"))
         if payload:
             ImageViewerDialog(payload, start, self).exec()
 

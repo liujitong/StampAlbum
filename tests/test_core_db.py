@@ -16,8 +16,15 @@ def test_migrate_creates_schema_and_is_idempotent(empty_db):
     conn = db.connect(empty_db)
     try:
         cols = db.table_columns(conn, "PostOfficeInformation")
-        for name in ("UID", "UpdatedAt", "DeletedAt", "Latitude", "Longitude", "GeoPrecision", "Favorite"):
+        for name in ("UID", "UpdatedAt", "DeletedAt", "Favorite", "OpenMon", "OpenTue", "OpenWed",
+                     "OpenThu", "OpenFri", "OpenSat", "OpenSun", "OpenHours"):
             assert name in cols
+        # v3.2 新库不再创建地图坐标列
+        for name in ("Latitude", "Longitude", "GeoPrecision", "GeocodedAt"):
+            assert name not in cols
+        assert "Name" in db.table_columns(conn, "Image")
+        assert "Name" in db.table_columns(conn, "ImageMeta")
+        assert "JingCards" in db.table_columns(conn, "Postmark")
         assert db.get_meta(conn, "device_id")
         assert conn.execute('SELECT COUNT(*) FROM "ImageMeta"').fetchone()[0] == 0
     finally:
@@ -36,7 +43,9 @@ def test_avatar_migration_upgrades_legacy_database(real_copy):
         # ImageMeta 与 Image 行数一致，且快照元数据不依赖读取 img
         assert conn.execute('SELECT COUNT(*) FROM "ImageMeta"').fetchone()[0] == \
             conn.execute('SELECT COUNT(*) FROM "Image" WHERE "UID" IS NOT NULL').fetchone()[0]
-        assert repo.geo_counts(conn)["total"] == total
+        coverage = repo.stats_overview(conn)["coverage"]
+        assert coverage["offices"] == total
+        assert coverage["schedule_known"] > 0
     finally:
         conn.close()
 
@@ -64,11 +73,14 @@ def test_office_crud_and_filters(seeded_db):
         assert repo.set_favorite(conn, office_id) is False
 
         repo.save_office(conn, office_id, ["江西省", "南昌市", "东湖区", "公园邮政所（新）", "S", "330000",
-                                           "花园角91号", "是", "0791-1", "周一营业"])
+                                           "花园角91号", "是", "0791-1", "周一至周六 09:00-17:00"],
+                         open_days=[1, 1, 1, 1, 1, 1, 0], open_hours="周一至周六 09:00-17:00")
         updated = repo.get_office(conn, office_id)
         assert updated["Sitename"] == "公园邮政所（新）"
         assert updated["Jinrong"] == "是"
         assert updated["Note"] == "首枚"
+        assert updated["OpenMon"] == 1 and updated["OpenSun"] == 0
+        assert updated["OpenHours"] == "周一至周六 09:00-17:00"
     finally:
         conn.close()
 
@@ -85,8 +97,12 @@ def test_postmark_image_and_soft_delete(seeded_db):
         assert len(repo.list_images(conn, office_id)) == 1
         assert conn.execute('SELECT COUNT(*), SUM(HasBlob) FROM "ImageMeta"').fetchone()[:] == (1, 1)
 
-        repo.add_image(conn, office_id, make_png((200, 30, 30)))
+        img_id = repo.add_image(conn, office_id, make_png((200, 30, 30)), name="日戳特写")
         assert conn.execute('SELECT COUNT(*) FROM "ImageMeta"').fetchone()[0] == 2
+        assert repo.get_image(conn, img_id)["Name"] == "日戳特写"
+        assert repo.rename_image(conn, img_id, "风景戳·断桥") is True
+        assert repo.get_image(conn, img_id)["Name"] == "风景戳·断桥"
+        assert any(r["ID"] == img_id for r in repo.gallery_page(conn, 20, 0, "风景戳"))
         image_id = conn.execute('SELECT "ID" FROM "Image" ORDER BY "ID" LIMIT 1').fetchone()[0]
         repo.delete_image(conn, image_id)
         assert conn.execute('SELECT COUNT(*) FROM "ImageMeta" WHERE "HasBlob" = 1').fetchone()[0] == 1

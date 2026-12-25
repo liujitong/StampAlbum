@@ -12,18 +12,33 @@ from app import db, official, repo
 from app.update_center import UpdateController
 
 
-def _item(province, city, county, sitename, address="地址A", phone="123", suffix="", flags=None, zipcode="330000"):
+def _item(province, city, county, sitename, address="地址A", phone="123", suffix="", flags=None,
+          zipcode="330000", opentime="周一至周六09:00-17:00", today_time="09:00-17:00", yytime="00:00"):
     return {
         "province": province, "cities": city, "county": county, "sitename": sitename,
         "sitenameSuffix": suffix, "zipcode": zipcode, "address": address, "flagjr": "是",
-        "phone": phone, "dayFlags": flags or [1, 1, 1, 1, 1, 0, 0],
+        "phone": phone, "dayFlags": flags if flags is not None else [1, 1, 1, 1, 1, 1, 0],
+        "opentime": opentime, "todayTime": today_time, "yytime": yytime,
     }
 
 
 def test_official_fields_mapping():
     fields = official.official_fields(_item("江西省", "南昌市", "东湖区", "公园邮政所"))
     assert fields["city"] == "南昌市" and fields["flagjr"] == "是" and fields["zipcode"] == "330000"
-    assert "周一营业" in fields["time"] and "周六不营业" in fields["time"]
+    assert fields["open_flags"] == [1, 1, 1, 1, 1, 1, 0]
+    assert fields["open_hours"] == "周一至周六09:00-17:00"
+    assert fields["time"] == "周一至周六 09:00-17:00"
+    # opentime 为空时回退 todayTime；再空时忽略无意义的 00:00
+    fallback = official.official_fields(_item("江西省", "南昌市", "东湖区", "公园邮政所", opentime="",
+                                              today_time="09:00-11:00 12:00-16:00"))
+    assert fallback["open_hours"] == "09:00-11:00 12:00-16:00"
+    no_hours = official.official_fields(_item("江西省", "南昌市", "东湖区", "公园邮政所", opentime="",
+                                              today_time="", yytime="00:00"))
+    assert no_hours["open_hours"] == ""
+    unknown_item = _item("江西省", "南昌市", "东湖区", "公园邮政所", opentime="", today_time="")
+    unknown_item["dayFlags"] = None
+    unknown = official.official_fields(unknown_item)
+    assert unknown["open_flags"] == [None] * 7 and unknown["time"] == "未知"
     assert official.generate_business_hours([1] * 7).count("营业") == 7
     assert official.generate_business_hours(None) == "未知"
 
@@ -113,15 +128,27 @@ def test_apply_items_modes_and_dry_run(seeded_db):
                                        scope_city="南昌市", scope_county="东湖区")
     assert stats["updated"] == 1 and stats["added"] == 0 and stats["unchanged"] == 1
     conn = db.connect(seeded_db)
-    row = conn.execute('SELECT Address, Phone FROM PostOfficeInformation WHERE Sitename = ?',
+    row = conn.execute('SELECT Address, Phone, OpenMon, OpenSat, OpenSun, OpenHours FROM PostOfficeInformation WHERE Sitename = ?',
                        ("公园邮政所",)).fetchone()
     assert row["Address"] == "新地址1号" and row["Phone"] == "999"
+    assert row["OpenMon"] == 1 and row["OpenSat"] == 1 and row["OpenSun"] == 0
+    assert row["OpenHours"] == "周一至周六09:00-17:00"
     conn.close()
 
     # 第二次相同数据：全部未变
     stats = official.apply_items_to_db(seeded_db, items, mode="smart", scope_province="江西省",
                                        scope_city="南昌市", scope_county="东湖区")
     assert stats["updated"] == 0 and stats["unchanged"] == 2
+
+    # 官网某次返回营业时间为空时，不覆盖已保存的营业时间
+    cleared = [_item("江西省", "南昌市", "东湖区", "公园邮政所", address="新地址1号", phone="999",
+                     opentime="", today_time="", yytime="00:00")]
+    official.apply_items_to_db(seeded_db, cleared, mode="smart", scope_province="江西省",
+                               scope_city="南昌市", scope_county="东湖区")
+    conn = db.connect(seeded_db)
+    assert conn.execute('SELECT OpenHours FROM PostOfficeInformation WHERE Sitename = ?',
+                        ("公园邮政所",)).fetchone()[0] == "周一至周六09:00-17:00"
+    conn.close()
 
     # full：本次返回中没有的网点标记疑似撤销（不删除）
     stats = official.apply_items_to_db(seeded_db, items, mode="full", scope_province="江西省",

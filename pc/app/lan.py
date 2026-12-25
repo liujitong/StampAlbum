@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 
 from . import repo
 from .config import APP_VERSION
+from . import schedule
 from .db import connect, device_id, device_name, get_meta, utc_now
 
 PROTOCOL_VERSION = 2
@@ -64,9 +65,9 @@ def _office_dict(row) -> dict:
         "county": row["County"], "sitename": row["Sitename"],
         "zipcode": row["ZipCode"], "jinrong": row["Jinrong"], "address": row["Address"],
         "phone": row["Phone"], "time": row["Time"], "site_suffix": row["SiteSuffix"],
+        "open_days": schedule.row_flags(row), "open_hours": row["OpenHours"] or "",
         "update_time": row["Update_time"], "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
-        "deleted_at": row["DeletedAt"], "latitude": row["Latitude"], "longitude": row["Longitude"],
-        "geo_precision": row["GeoPrecision"], "favorite": int(row["Favorite"] or 0),
+        "deleted_at": row["DeletedAt"], "favorite": int(row["Favorite"] or 0),
     }
 
 
@@ -75,7 +76,7 @@ def _pm_dict(row) -> dict:
         "uid": row["UID"], "office_uid": row["PostOfficeUID"],
         "status_ri": int(row["Status_ri"] or 0), "note": row["Note"],
         "status_jing": int(row["Status_jing"] or 0), "jing_information": row["JingInformation"],
-        "update_time": row["Update_time"], "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
+        "jing_cards": row["JingCards"] or "", "update_time": row["Update_time"], "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
         "deleted_at": row["DeletedAt"],
     }
 
@@ -101,7 +102,7 @@ def build_snapshot(conn, include_images: bool = True) -> dict:
         # 只查元数据，不加载大字段 img；LENGTH(img) 在 SQLite 内计算，避免把几百 MB 图片读进内存
         rows = conn.execute(
             'SELECT "UID", "PostOfficeUID", "SHA256", "Size" AS size, "UpdatedAt", "DeletedAt", '
-            '"HasBlob" AS has_blob FROM "ImageMeta" ORDER BY "UID"'
+            '"HasBlob" AS has_blob, "Name" FROM "ImageMeta" ORDER BY "UID"'
         ).fetchall()
         for row in rows:
             if not row["UID"]:
@@ -111,6 +112,7 @@ def build_snapshot(conn, include_images: bool = True) -> dict:
                 "size": int(row["size"] or 0),
                 "updated_at": row["UpdatedAt"] or "0000-01-01T00:00:00.000Z",
                 "deleted_at": row["DeletedAt"], "has_blob": bool(row["has_blob"]),
+                "name": row["Name"] or "",
             })
     return {
         "protocol": PROTOCOL_VERSION, "app": "StampAlbum", "app_version": APP_VERSION,
@@ -122,8 +124,7 @@ def build_snapshot(conn, include_images: bool = True) -> dict:
 
 _OFFICE_FIELDS = [
     "province", "city", "county", "sitename", "zipcode", "jinrong", "address", "phone",
-    "time", "site_suffix", "update_time", "updated_at", "deleted_at",
-    "latitude", "longitude", "geo_precision", "favorite",
+    "time", "site_suffix", "open_days", "open_hours", "update_time", "updated_at", "deleted_at", "favorite",
 ]
 
 
@@ -131,14 +132,17 @@ def _differs(item: dict, local) -> bool:
     pairs = [
         ("province", "Province"), ("city", "City"), ("county", "County"), ("sitename", "Sitename"),
         ("zipcode", "ZipCode"), ("jinrong", "Jinrong"), ("address", "Address"), ("phone", "Phone"),
-        ("time", "Time"), ("site_suffix", "SiteSuffix"), ("latitude", "Latitude"),
-        ("longitude", "Longitude"), ("geo_precision", "GeoPrecision"),
+        ("time", "Time"), ("site_suffix", "SiteSuffix"),
     ]
     for key, column in pairs:
         a = item.get(key)
         b = local[column]
         if (a if a is not None else "") != (b if b is not None else ""):
             return True
+    if item.get("open_days") is not None and schedule.normalize_flags(item.get("open_days")) != schedule.row_flags(local):
+        return True
+    if item.get("open_hours") is not None and (item.get("open_hours") or "") != (local["OpenHours"] or ""):
+        return True
     return int(item.get("favorite") or 0) != int(local["Favorite"] or 0)
 
 
@@ -179,7 +183,7 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                 continue
             item = {key: raw.get(key) for key in _OFFICE_FIELDS}
             for key in ("province", "city", "county", "sitename", "zipcode", "jinrong", "address",
-                        "phone", "time", "site_suffix", "geo_precision"):
+                        "phone", "time", "site_suffix", "open_hours"):
                 item[key] = _sanitize_text(item.get(key), 300)
             uid = str(raw.get("uid") or "")
             if not uid:
@@ -203,15 +207,20 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                         fav = 1 if int(item.get("favorite") or 0) else 0
                     except (TypeError, ValueError):
                         fav = 0
+                    incoming_flags = (schedule.normalize_flags(raw.get("open_days"))
+                                      if raw.get("open_days") is not None else schedule.row_flags(local))
+                    incoming_hours = (item["open_hours"] if raw.get("open_hours") is not None
+                                      else (local["OpenHours"] or ""))
+                    day_assign = ", ".join(f'"{column}"=?' for column in schedule.DAY_COLUMNS)
                     conn.execute(
                         'UPDATE "PostOfficeInformation" SET "Province"=?, "City"=?, "County"=?, "Sitename"=?, '
                         '"ZipCode"=?, "Jinrong"=?, "Address"=?, "Phone"=?, "Time"=?, "SiteSuffix"=?, '
-                        '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "Latitude"=?, "Longitude"=?, '
-                        '"GeoPrecision"=?, "Favorite"=? WHERE "ID"=?',
+                        f'{day_assign}, "OpenHours"=?, '
+                        '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "Favorite"=? WHERE "ID"=?',
                         (item["province"], item["city"], item["county"], item["sitename"], item["zipcode"],
                          item["jinrong"], item["address"], item["phone"], item["time"], item["site_suffix"],
-                         item["update_time"] or today, incoming_ts, item["deleted_at"], item["latitude"],
-                         item["longitude"], item["geo_precision"], fav, local["ID"]),
+                         *incoming_flags, incoming_hours or "",
+                         item["update_time"] or today, incoming_ts, item["deleted_at"], fav, local["ID"]),
                     )
                     stats["offices"]["updated"] += 1
                 else:
@@ -224,15 +233,17 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                     fav = 1 if int(item.get("favorite") or 0) else 0
                 except (TypeError, ValueError):
                     fav = 0
+                day_columns = ", ".join(f'"{column}"' for column in schedule.DAY_COLUMNS)
+                day_marks = ", ".join("?" for _ in schedule.DAY_COLUMNS)
                 cursor = conn.execute(
                     'INSERT INTO "PostOfficeInformation" '
                     '("Province","City","County","Sitename","ZipCode","Jinrong","Address","Phone","Time",'
-                    '"SiteSuffix","Update_time","UID","UpdatedAt","Latitude","Longitude","GeoPrecision","Favorite") '
-                    'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    '"SiteSuffix","Update_time","UID","UpdatedAt","Favorite",' + day_columns + ',"OpenHours") '
+                    'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,' + day_marks + ',?)',
                     (item["province"], item["city"], item["county"], item["sitename"], item["zipcode"],
                      item["jinrong"], item["address"], item["phone"], item["time"], item["site_suffix"],
-                     item["update_time"] or today, uid, incoming_ts, item["latitude"], item["longitude"],
-                     item["geo_precision"], fav),
+                     item["update_time"] or today, uid, incoming_ts, fav,
+                     *schedule.normalize_flags(item.get("open_days")), item.get("open_hours") or ""),
                 )
                 office_by_uid[uid] = conn.execute(
                     'SELECT * FROM "PostOfficeInformation" WHERE "ID" = ?', (cursor.lastrowid,)
@@ -267,17 +278,21 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                 status_ri, status_jing = 0, 0
             note = _sanitize_text(raw.get("note"), 5000)
             jing_info = _sanitize_text(raw.get("jing_information"), 5000)
+            incoming_cards = (_sanitize_text(raw.get("jing_cards"), 20000)
+                              if "jing_cards" in raw else None)
             if local is not None:
                 local_ts = local["UpdatedAt"] or "0000-01-01T00:00:00.000Z"
                 wins = incoming_ts > local_ts
                 if incoming_ts == local_ts and remote_device > (server_device or ""):
                     wins = True
                 if wins:
+                    cards_value = incoming_cards if incoming_cards is not None else (local["JingCards"] or "")
                     conn.execute(
                         'UPDATE "Postmark" SET "Status_ri"=?, "Note"=?, "Status_jing"=?, "JingInformation"=?, '
-                        '"Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "PostOfficeUID"=? WHERE "PostOfficeID"=?',
-                        (status_ri, note, status_jing, jing_info, raw.get("update_time") or today,
-                         incoming_ts, raw.get("deleted_at"), office_uid, office_id),
+                        '"JingCards"=?, "Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "PostOfficeUID"=? '
+                        'WHERE "PostOfficeID"=?',
+                        (status_ri, note, status_jing, jing_info, cards_value,
+                         raw.get("update_time") or today, incoming_ts, raw.get("deleted_at"), office_uid, office_id),
                     )
                     stats["postmarks"]["updated"] += 1
                 else:
@@ -285,10 +300,11 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
             else:
                 conn.execute(
                     'INSERT OR REPLACE INTO "Postmark" '
-                    '("PostOfficeID","Status_ri","Note","Status_jing","JingInformation","Update_time",'
-                    '"UID","PostOfficeUID","UpdatedAt","DeletedAt") VALUES (?,?,?,?,?,?,?,?,?,?)',
-                    (office_id, status_ri, note, status_jing, jing_info, raw.get("update_time") or today,
-                     uid or uuid.uuid4().hex, office_uid, incoming_ts, raw.get("deleted_at")),
+                    '("PostOfficeID","Status_ri","Note","Status_jing","JingInformation","JingCards","Update_time",'
+                    '"UID","PostOfficeUID","UpdatedAt","DeletedAt") VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                    (office_id, status_ri, note, status_jing, jing_info, incoming_cards or "",
+                     raw.get("update_time") or today, uid or uuid.uuid4().hex, office_uid, incoming_ts,
+                     raw.get("deleted_at")),
                 )
                 stats["postmarks"]["added"] += 1
 
@@ -307,6 +323,12 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                         conn.execute(
                             'UPDATE "Image" SET "DeletedAt"=?, "UpdatedAt"=?, "img"=NULL WHERE "ID"=?',
                             (raw.get("deleted_at"), incoming_ts, local["ID"]),
+                        )
+                        stats["images"]["updated"] += 1
+                    elif "name" in raw and raw.get("name") != (local["Name"] or ""):
+                        conn.execute(
+                            'UPDATE "Image" SET "Name"=?, "UpdatedAt"=? WHERE "ID"=?',
+                            (_sanitize_text(raw.get("name"), 80) or None, incoming_ts, local["ID"]),
                         )
                         stats["images"]["updated"] += 1
                     else:
@@ -330,10 +352,12 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
         conn.close()
 
 
-def store_image(db_path, uid: str, office_uid: str, data: bytes, updated_at: str = "") -> str:
+def store_image(db_path, uid: str, office_uid: str, data: bytes, updated_at: str = "",
+                name: Optional[str] = None) -> str:
     """保存客户端上传的图片，返回 added/updated/skipped。校验 SHA-256 由调用方先做。"""
     digest = hashlib.sha256(data).hexdigest()
     now = updated_at or utc_now()
+    clean_name = (_sanitize_text(name, 80) or None) if name is not None else None
     conn = connect(db_path)
     conn.isolation_level = None
     try:
@@ -349,17 +373,23 @@ def store_image(db_path, uid: str, office_uid: str, data: bytes, updated_at: str
             if now > (local["UpdatedAt"] or "") and local["SHA256"] != digest:
                 conn.execute(
                     'UPDATE "Image" SET "img"=?, "SHA256"=?, "UpdatedAt"=?, "DeletedAt"=NULL, '
-                    '"PostOfficeID"=?, "PostOfficeUID"=? WHERE "ID"=?',
-                    (data, digest, now, office["ID"], office_uid, local["ID"]),
+                    '"PostOfficeID"=?, "PostOfficeUID"=?, "Name"=COALESCE(?, "Name") WHERE "ID"=?',
+                    (data, digest, now, office["ID"], office_uid, clean_name, local["ID"]),
+                )
+                result = "updated"
+            elif clean_name is not None and clean_name != (local["Name"] or ""):
+                conn.execute(
+                    'UPDATE "Image" SET "Name"=?, "UpdatedAt"=? WHERE "ID"=?',
+                    (clean_name, now, local["ID"]),
                 )
                 result = "updated"
             else:
                 result = "skipped"
         else:
             conn.execute(
-                'INSERT INTO "Image" ("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt") '
-                'VALUES (?,?,?,?,?,?)',
-                (office["ID"], data, uid, office_uid, digest, now),
+                'INSERT INTO "Image" ("PostOfficeID","img","UID","PostOfficeUID","SHA256","UpdatedAt","Name") '
+                'VALUES (?,?,?,?,?,?,?)',
+                (office["ID"], data, uid, office_uid, digest, now, clean_name),
             )
             result = "added"
         conn.execute("COMMIT")
@@ -781,8 +811,10 @@ def _make_handler(server_obj: LanServer):
                         self._error(400, "图片校验失败")
                         return
                     try:
+                        from urllib.parse import unquote
+                        image_name = unquote(self.headers.get("X-Image-Name") or "")
                         result = store_image(server_obj.db_path, uid, office_uid, raw,
-                                             self.headers.get("X-Updated-At") or "")
+                                             self.headers.get("X-Updated-At") or "", image_name)
                     except LookupError:
                         self._error(404, "关联网点不存在")
                         return

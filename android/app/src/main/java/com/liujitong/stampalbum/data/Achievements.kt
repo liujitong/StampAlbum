@@ -115,10 +115,10 @@ object AchievementEngine {
         Spec("note100", "curation", 3, "邮戳手记", "为 100 个邮戳写下备注", "notes", 100.0, "枚", "📔", false),
         Spec("jinginfo10", "curation", 1, "景戳有记", "记录 10 枚风景戳的图案信息", "jing_notes", 10.0, "枚", "🏞️", false),
         Spec("jinginfo50", "curation", 2, "景戳图鉴", "记录 50 枚风景戳的图案信息", "jing_notes", 50.0, "枚", "📗", false),
-        Spec("map50", "curation", 2, "地图行者", "为 50 个网点完成地图定位", "located", 50.0, "个", "🗺️", false),
-        Spec("map200", "curation", 3, "地图达人", "为 200 个网点完成地图定位", "located", 200.0, "个", "📍", false),
-        Spec("map500", "curation", 4, "地图收藏家", "为 500 个网点完成地图定位", "located", 500.0, "个", "🧭", false),
-        Spec("map1000", "curation", 5, "地图大师", "为 1000 个网点完成地图定位", "located", 1000.0, "个", "🛰️", false),
+        Spec("jingscene25", "curation", 2, "景图图鉴", "累计记录 25 种风景戳图案", "jing_scenes", 25.0, "种", "🏞️", false),
+        Spec("jingscene100", "curation", 3, "百景入册", "累计记录 100 种风景戳图案", "jing_scenes", 100.0, "种", "🌄", false),
+        Spec("cardname10", "curation", 3, "戳卡有名", "为 10 种景图填写对应戳卡名称", "jing_cards", 10.0, "种", "🏷️", false),
+        Spec("namedimg20", "curation", 4, "名归其位", "为 20 张上传图片设置自定义名称", "named_images", 20.0, "张", "📝", false),
         Spec("backup1", "curation", 1, "未雨绸缪", "完成 1 次数据库备份", "backup_logs", 1.0, "次", "💾", false),
         Spec("backup5", "curation", 2, "备份习惯", "完成 5 次数据库备份", "backup_logs", 5.0, "次", "🧳", false),
         Spec("sync5", "curation", 1, "同步达人", "完成 5 次多端同步或局域网互传", "sync_logs", 5.0, "次", "🔄", false),
@@ -145,6 +145,9 @@ object AchievementEngine {
         "images" -> m.images.toDouble()
         "notes" -> m.notes.toDouble()
         "jing_notes" -> m.jingNotes.toDouble()
+        "jing_scenes" -> m.jingScenes.toDouble()
+        "jing_cards" -> m.jingCards.toDouble()
+        "named_images" -> m.namedImages.toDouble()
         "triple" -> m.triple.toDouble()
         "active_days" -> m.activeDays.toDouble()
         "streak_longest" -> m.streakLongest.toDouble()

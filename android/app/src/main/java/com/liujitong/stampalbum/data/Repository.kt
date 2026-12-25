@@ -7,11 +7,6 @@ import java.io.File
 import java.time.LocalDate
 import java.time.YearMonth
 
-data class UnlocatedRow(
-    val id: Long, val uid: String, val province: String?, val city: String?,
-    val county: String?, val address: String?,
-)
-
 class Repository(private val helper: StampDb) {
 
     private val db: SQLiteDatabase get() = helper.writableDatabase
@@ -59,11 +54,6 @@ class Repository(private val helper: StampDb) {
         return if (idx < 0 || isNull(idx)) null else getString(idx)
     }
 
-    private fun Cursor.doubleOf(column: String): Double? {
-        val idx = getColumnIndex(column)
-        return if (idx < 0 || isNull(idx)) null else getDouble(idx)
-    }
-
     private fun Cursor.toOffice(): Office = Office(
         id = getLong(getColumnIndexOrThrow("ID")),
         uid = textOf("UID") ?: "",
@@ -84,15 +74,17 @@ class Repository(private val helper: StampDb) {
         statusJing = textOf("Status_jing")?.toIntOrNull() ?: 0,
         note = textOf("pm_note"),
         jingInfo = textOf("pm_jing"),
-        latitude = doubleOf("Latitude"),
-        longitude = doubleOf("Longitude"),
-        geoPrecision = textOf("GeoPrecision"),
-        geocodedAt = textOf("GeocodedAt"),
+        jingCards = textOf("pm_cards"),
+        openDays = Schedule.DAY_COLUMNS.map { column ->
+            val idx = getColumnIndex(column)
+            if (idx < 0 || isNull(idx)) null else getInt(idx)
+        },
+        openHours = textOf("OpenHours"),
         favorite = (textOf("Favorite")?.toIntOrNull() ?: 0) == 1,
     )
 
     private val officeSelect = "SELECT p.*, pm.\"Status_ri\", pm.\"Status_jing\", " +
-        "pm.\"Note\" AS pm_note, pm.\"JingInformation\" AS pm_jing $joined"
+        "pm.\"Note\" AS pm_note, pm.\"JingInformation\" AS pm_jing, pm.\"JingCards\" AS pm_cards $joined"
 
     fun provinces(): List<String> = queryStrings(
         "SELECT DISTINCT Province FROM PostOfficeInformation WHERE DeletedAt IS NULL AND Province IS NOT NULL AND Province != '' ORDER BY Province"
@@ -157,15 +149,36 @@ class Repository(private val helper: StampDb) {
         }
     }
 
+    private fun putDayFlags(values: ContentValues, openDays: List<Int?>) {
+        Schedule.DAY_COLUMNS.forEachIndexed { index, column ->
+            val flag = openDays.getOrNull(index)
+            if (flag == null) values.putNull(column) else values.put(column, flag)
+        }
+    }
+
     fun saveOffice(id: Long, province: String, city: String, county: String, sitename: String,
                    suffix: String, zipcode: String, address: String, jinrong: String,
-                   phone: String, time: String) {
+                   phone: String, time: String, openDays: List<Int?>? = null, openHours: String? = null) {
         val values = ContentValues().apply {
             put("Province", province); put("City", city); put("County", county)
             put("Sitename", sitename); put("SiteSuffix", suffix); put("ZipCode", zipcode)
             put("Address", address); put("Jinrong", jinrong); put("Phone", phone)
-            put("Time", time); put("Update_time", LocalDate.now().toString())
-            put("UpdatedAt", StampDb.nowIso())
+            val hours = if (openHours != null) Schedule.normalizeHours(openHours) else null
+            val summary = if (openDays != null) Schedule.summarize(openDays, hours ?: "") else time
+            put("Time", if (summary.isBlank()) "未知" else summary)
+            if (openDays != null) putDayFlags(this, openDays)
+            if (hours != null) put("OpenHours", hours)
+            put("Update_time", LocalDate.now().toString()); put("UpdatedAt", StampDb.nowIso())
+        }
+        db.update("PostOfficeInformation", values, "ID=?", arrayOf(id.toString()))
+    }
+
+    fun saveOfficeSchedule(id: Long, openDays: List<Int?>, openHours: String) {
+        val hours = Schedule.normalizeHours(openHours)
+        val values = ContentValues().apply {
+            putDayFlags(this, openDays)
+            put("OpenHours", hours); put("Time", Schedule.summarize(openDays, hours))
+            put("Update_time", LocalDate.now().toString()); put("UpdatedAt", StampDb.nowIso())
         }
         db.update("PostOfficeInformation", values, "ID=?", arrayOf(id.toString()))
     }
@@ -216,68 +229,10 @@ class Repository(private val helper: StampDb) {
         return next
     }
 
-    fun setOfficeGeo(officeId: Long, latitude: Double, longitude: Double, precision: String) {
-        val now = StampDb.nowIso()
-        db.execSQL(
-            "UPDATE PostOfficeInformation SET Latitude=?, Longitude=?, GeoPrecision=?, GeocodedAt=?, UpdatedAt=? WHERE ID=?",
-            arrayOf(latitude, longitude, precision, now, now, officeId)
-        )
-    }
-
-    fun clearOfficeGeo(officeId: Long) {
-        db.execSQL(
-            "UPDATE PostOfficeInformation SET Latitude=NULL, Longitude=NULL, GeoPrecision=NULL, GeocodedAt=NULL, UpdatedAt=? WHERE ID=?",
-            arrayOf(StampDb.nowIso(), officeId)
-        )
-    }
-
-    fun geoCounts(): Pair<Int, Int> {
-        var located = 0; var total = 0
-        db.rawQuery(
-            "SELECT COUNT(*), SUM(CASE WHEN Latitude IS NOT NULL AND Longitude IS NOT NULL THEN 1 ELSE 0 END) " +
-                "FROM PostOfficeInformation WHERE DeletedAt IS NULL", null
-        ).use { c -> if (c.moveToFirst()) { total = c.getInt(0); located = c.getInt(1) } }
-        return located to total
-    }
-
-    fun unlocatedRows(onlyMissing: Boolean = true): List<UnlocatedRow> {
-        val extra = if (onlyMissing) " AND (Latitude IS NULL OR Longitude IS NULL)" else ""
-        val list = mutableListOf<UnlocatedRow>()
-        db.rawQuery(
-            "SELECT ID, COALESCE(UID,''), Province, City, County, Address FROM PostOfficeInformation " +
-                "WHERE DeletedAt IS NULL$extra ORDER BY Province, City, County, ID", null
-        ).use { c ->
-            while (c.moveToNext()) {
-                list.add(UnlocatedRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5)))
-            }
-        }
-        return list
-    }
-
     fun favoriteCount(): Int {
         db.rawQuery("SELECT COUNT(*) FROM PostOfficeInformation WHERE DeletedAt IS NULL AND COALESCE(Favorite,0)=1", null).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
         }
-    }
-
-    fun mapPoints(favoriteOnly: Boolean = false): List<GeoPoint> {
-        val list = mutableListOf<GeoPoint>()
-        val extra = if (favoriteOnly) " AND COALESCE(p.Favorite,0)=1" else ""
-        db.rawQuery(
-            "SELECT p.ID, COALESCE(p.UID,''), COALESCE(p.Sitename,''), p.Province, p.City, p.County, " +
-                "p.Latitude, p.Longitude, p.GeoPrecision, COALESCE(p.Favorite,0), COALESCE(pm.Status_ri,0), COALESCE(pm.Status_jing,0) " +
-                "FROM PostOfficeInformation p LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND pm.DeletedAt IS NULL " +
-                "WHERE p.DeletedAt IS NULL AND p.Latitude IS NOT NULL AND p.Longitude IS NOT NULL$extra ORDER BY p.ID", null
-        ).use { c ->
-            while (c.moveToNext()) {
-                val region = listOfNotNull(c.getString(3), c.getString(4), c.getString(5))
-                    .filter { it.isNotBlank() }.joinToString(" ")
-                val ri = c.getInt(10); val jing = c.getInt(11)
-                list.add(GeoPoint(c.getLong(0), c.getString(1), c.getString(2), region, c.getDouble(6), c.getDouble(7),
-                    c.getString(8), c.getInt(9) == 1, ri == 1 && (jing == 1 || jing == 2)))
-            }
-        }
-        return list
     }
 
     fun postmark(officeId: Long): Postmark {
@@ -295,6 +250,7 @@ class Repository(private val helper: StampDb) {
                     jingInfo = c.getString(c.getColumnIndexOrThrow("JingInformation")),
                     updatedAt = c.getString(c.getColumnIndexOrThrow("UpdatedAt")),
                     officeUid = c.getString(c.getColumnIndexOrThrow("PostOfficeUID")),
+                    jingCards = c.getString(c.getColumnIndexOrThrow("JingCards")),
                 )
             }
         }
@@ -306,14 +262,16 @@ class Repository(private val helper: StampDb) {
             put("PostOfficeUID", office?.uid); put("UpdatedAt", now)
         }
         db.insertWithOnConflict("Postmark", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-        return Postmark(officeId, values.getAsString("UID"), 0, 0, "", "", now)
+        return Postmark(officeId, values.getAsString("UID"), 0, 0, "", "", now, office?.uid, null)
     }
 
-    fun savePostmark(officeId: Long, statusRi: Int, statusJing: Int, note: String, jingInfo: String) {
+    fun savePostmark(officeId: Long, statusRi: Int, statusJing: Int, note: String, jingInfo: String,
+                     jingCards: String? = null) {
         postmark(officeId)
         val values = ContentValues().apply {
             put("Status_ri", statusRi); put("Status_jing", statusJing)
             put("Note", note); put("JingInformation", jingInfo)
+            if (jingCards != null) put("JingCards", jingCards)
             put("Update_time", LocalDate.now().toString()); put("UpdatedAt", StampDb.nowIso())
         }
         db.update("Postmark", values, "PostOfficeID=?", arrayOf(officeId.toString()))
@@ -322,13 +280,13 @@ class Repository(private val helper: StampDb) {
     fun images(officeId: Long): List<ImageRecord> {
         val list = mutableListOf<ImageRecord>()
         db.rawQuery(
-            "SELECT ID, UID FROM Image WHERE PostOfficeID=? AND DeletedAt IS NULL AND img IS NOT NULL ORDER BY ID",
+            "SELECT ID, UID, Name FROM Image WHERE PostOfficeID=? AND DeletedAt IS NULL AND img IS NOT NULL ORDER BY ID",
             arrayOf(officeId.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val bytes = imageBytes(id) ?: continue
-                list.add(ImageRecord(id, c.getString(1), bytes))
+                list.add(ImageRecord(id, c.getString(1), bytes, c.getString(2)))
             }
         }
         return list
@@ -367,14 +325,25 @@ class Repository(private val helper: StampDb) {
 
     fun image(id: Long): ByteArray? = imageBytes(id)
 
-    fun addImage(officeId: Long, bytes: ByteArray): Long {
+    fun addImage(officeId: Long, bytes: ByteArray, name: String? = null): Long {
         val office = office(officeId)
+        val cleanName = name?.trim()?.take(80)?.ifBlank { null }
         val values = ContentValues().apply {
             put("PostOfficeID", officeId); put("img", bytes)
             put("UID", StampDb.uuid()); put("PostOfficeUID", office?.uid)
             put("SHA256", StampDb.sha256(bytes)); put("UpdatedAt", StampDb.nowIso())
+            if (cleanName != null) put("Name", cleanName) else putNull("Name")
         }
         return db.insert("Image", null, values)
+    }
+
+    fun renameImage(id: Long, name: String) {
+        val clean = name.trim().replace(Regex("\\s+"), " ").take(80)
+        val values = ContentValues().apply {
+            if (clean.isBlank()) putNull("Name") else put("Name", clean)
+            put("UpdatedAt", StampDb.nowIso())
+        }
+        db.update("Image", values, "ID=?", arrayOf(id.toString()))
     }
 
     fun deleteImage(id: Long) {
@@ -481,13 +450,13 @@ class Repository(private val helper: StampDb) {
         val args = mutableListOf<String>()
         var extra = ""
         if (search.isNotBlank()) {
-            extra = " AND (p.Sitename LIKE ? OR p.Address LIKE ? OR p.County LIKE ? OR pm.Note LIKE ?)"
-            repeat(4) { args.add("%$search%") }
+            extra = " AND (COALESCE(i.Name,'') LIKE ? OR p.Sitename LIKE ? OR p.Address LIKE ? OR p.County LIKE ? OR pm.Note LIKE ?)"
+            repeat(5) { args.add("%$search%") }
         }
         args.add(limit.toString()); args.add(offset.toString())
         db.rawQuery(
             """
-            SELECT i.ID, p.ID, p.Province, p.City, p.County, p.Sitename
+            SELECT i.ID, p.ID, p.Province, p.City, p.County, p.Sitename, i.Name
             FROM Image i JOIN PostOfficeInformation p ON i.PostOfficeID=p.ID
             LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND pm.DeletedAt IS NULL
             WHERE p.DeletedAt IS NULL AND i.DeletedAt IS NULL AND i.img IS NOT NULL$extra
@@ -495,7 +464,7 @@ class Repository(private val helper: StampDb) {
             """.trimIndent(), args.toTypedArray()
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(GalleryImage(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), null))
+                list.add(GalleryImage(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5), null, c.getString(6)))
             }
         }
         return list
@@ -507,8 +476,8 @@ class Repository(private val helper: StampDb) {
             "SELECT COUNT(*) FROM Image i JOIN PostOfficeInformation p ON i.PostOfficeID=p.ID " +
                 "LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND pm.DeletedAt IS NULL " +
                 "WHERE p.DeletedAt IS NULL AND i.DeletedAt IS NULL AND i.img IS NOT NULL " +
-                "AND (p.Sitename LIKE ? OR p.Address LIKE ? OR p.County LIKE ? OR pm.Note LIKE ?)",
-            arrayOf("%$search%", "%$search%", "%$search%", "%$search%")
+                "AND (COALESCE(i.Name,'') LIKE ? OR p.Sitename LIKE ? OR p.Address LIKE ? OR p.County LIKE ? OR pm.Note LIKE ?)",
+            arrayOf("%$search%", "%$search%", "%$search%", "%$search%", "%$search%")
         ).use { c -> return if (c.moveToFirst()) c.getInt(0) else 0 }
     }
 
@@ -551,6 +520,7 @@ class Repository(private val helper: StampDb) {
                     jingInfo = c.getString(c.getColumnIndexOrThrow("JingInformation")),
                     updatedAt = c.getString(c.getColumnIndexOrThrow("UpdatedAt")),
                     officeUid = c.getString(c.getColumnIndexOrThrow("office_uid")),
+                    jingCards = c.getString(c.getColumnIndexOrThrow("JingCards")),
                 ))
             }
         }
@@ -624,21 +594,20 @@ class Repository(private val helper: StampDb) {
     }
 
     fun achievementMetrics(): AchievementMetrics {
-        var offices = 0; var riDone = 0; var jingDone = 0; var completed = 0; var partial = 0; var located = 0
+        var offices = 0; var riDone = 0; var jingDone = 0; var completed = 0; var partial = 0
         db.rawQuery(
             "SELECT COUNT(*), " +
                 "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 THEN 1 ELSE 0 END), " +
                 "SUM(CASE WHEN COALESCE(pm.Status_jing,0)=1 THEN 1 ELSE 0 END), " +
                 "SUM(CASE WHEN COALESCE(pm.Status_ri,0)=1 AND COALESCE(pm.Status_jing,0) IN (1,2) THEN 1 ELSE 0 END), " +
                 "SUM(CASE WHEN NOT (COALESCE(pm.Status_ri,0)=1 AND COALESCE(pm.Status_jing,0) IN (1,2)) " +
-                "AND (COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1) THEN 1 ELSE 0 END), " +
-                "SUM(CASE WHEN p.Latitude IS NOT NULL AND p.Longitude IS NOT NULL THEN 1 ELSE 0 END) " +
+                "AND (COALESCE(pm.Status_ri,0)=1 OR COALESCE(pm.Status_jing,0)=1) THEN 1 ELSE 0 END) " +
                 "FROM PostOfficeInformation p LEFT JOIN Postmark pm ON p.ID=pm.PostOfficeID AND (pm.DeletedAt IS NULL OR pm.DeletedAt='') " +
                 "WHERE p.DeletedAt IS NULL OR p.DeletedAt=''", null
         ).use { c ->
             if (c.moveToFirst()) {
                 offices = c.getInt(0); riDone = c.getInt(1); jingDone = c.getInt(2)
-                completed = c.getInt(3); partial = c.getInt(4); located = c.getInt(5)
+                completed = c.getInt(3); partial = c.getInt(4)
             }
         }
         var provinceLit = 0; var provinceClear = 0; var provinceMax = 0
@@ -703,6 +672,28 @@ class Repository(private val helper: StampDb) {
             ).use { c -> if (c.moveToFirst()) triple = c.getInt(0) }
         }
         val images = galleryCount()
+        var namedImages = 0
+        runCatching {
+            db.rawQuery(
+                "SELECT COUNT(*) FROM Image img JOIN PostOfficeInformation p ON p.ID=img.PostOfficeID " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (img.DeletedAt IS NULL OR img.DeletedAt='') " +
+                    "AND TRIM(COALESCE(img.Name,''))!=''", null
+            ).use { c -> if (c.moveToFirst()) namedImages = c.getInt(0) }
+        }
+        val sceneNames = mutableSetOf<String>()
+        var jingCards = 0
+        runCatching {
+            db.rawQuery(
+                "SELECT pm.JingInformation, pm.JingCards FROM Postmark pm " +
+                    "JOIN PostOfficeInformation p ON p.ID=pm.PostOfficeID " +
+                    "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (pm.DeletedAt IS NULL OR pm.DeletedAt='')", null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    Scenes.parseScenes(c.getString(0)).forEach { sceneNames.add(it.name) }
+                    jingCards += Scenes.parseCards(c.getString(1)).size
+                }
+            }
+        }
 
         var nightEvents = 0; var backupLogs = 0; var syncLogs = 0
         val daySet = mutableSetOf<LocalDate>()
@@ -737,7 +728,8 @@ class Repository(private val helper: StampDb) {
             offices = offices, riDone = riDone, jingDone = jingDone, completed = completed, partial = partial,
             totalCollected = riDone + jingDone, rate = if (offices > 0) completed * 100.0 / offices else 0.0,
             provinceLit = provinceLit, provinceClear = provinceClear, provinceMaxCollected = provinceMax,
-            cities = cities, counties = counties, cityMaxCollected = cityMax, located = located,
+            cities = cities, counties = counties, cityMaxCollected = cityMax,
+            namedImages = namedImages, jingScenes = sceneNames.size, jingCards = jingCards,
             favorites = favorites, images = images, notes = notes, jingNotes = jingNotes, triple = triple,
             activeDays = daySet.size, nightEvents = nightEvents, yearsActive = years.size,
             backupLogs = backupLogs, syncLogs = syncLogs,
@@ -793,18 +785,22 @@ class Repository(private val helper: StampDb) {
         val provinceBuckets = buckets.map { (label, low, high) ->
             ProvinceBucket(label, provinces.count { it.rate >= low && it.rate <= high })
         }
-        var countiesTotal = 0; var citiesTotal = 0
+        var countiesTotal = 0; var citiesTotal = 0; var hoursKnown = 0; var scheduleKnown = 0
         runCatching {
             db.rawQuery("SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(Province,'')||'|'||COALESCE(City,'')||'|'||COALESCE(County,'') FROM PostOfficeInformation WHERE DeletedAt IS NULL OR DeletedAt='')", null)
                 .use { c -> if (c.moveToFirst()) countiesTotal = c.getInt(0) }
             db.rawQuery("SELECT COUNT(*) FROM (SELECT DISTINCT COALESCE(Province,'')||'|'||COALESCE(City,'') FROM PostOfficeInformation WHERE DeletedAt IS NULL OR DeletedAt='')", null)
                 .use { c -> if (c.moveToFirst()) citiesTotal = c.getInt(0) }
+            db.rawQuery("SELECT COUNT(*) FROM PostOfficeInformation WHERE (DeletedAt IS NULL OR DeletedAt='') AND TRIM(COALESCE(OpenHours,''))!=''", null)
+                .use { c -> if (c.moveToFirst()) hoursKnown = c.getInt(0) }
+            db.rawQuery("SELECT COUNT(*) FROM PostOfficeInformation WHERE (DeletedAt IS NULL OR DeletedAt='') AND (OpenMon IS NOT NULL OR OpenSun IS NOT NULL)", null)
+                .use { c -> if (c.moveToFirst()) scheduleKnown = c.getInt(0) }
         }
         val coverage = Coverage(
             provincesTotal = provinces.size, provincesLit = metrics.provinceLit, provincesCleared = metrics.provinceClear,
             citiesTotal = citiesTotal, citiesCollected = metrics.cities,
             countiesTotal = countiesTotal, countiesCollected = metrics.counties,
-            located = metrics.located,
+            hoursKnown = hoursKnown, scheduleKnown = scheduleKnown,
             offices = completion.total, notes = metrics.notes, favorites = metrics.favorites,
         )
         return StatsOverview(
@@ -822,11 +818,17 @@ class Repository(private val helper: StampDb) {
         val pm = postmarkCounts()
         val prov = provinceProgress()
         val logs = listLogs(12)
-        val (located, _) = geoCounts()
+        var scheduleKnown = 0; var hoursKnown = 0
+        runCatching {
+            db.rawQuery("SELECT COUNT(*) FROM PostOfficeInformation WHERE (DeletedAt IS NULL OR DeletedAt='') AND (OpenMon IS NOT NULL OR OpenSun IS NOT NULL)", null)
+                .use { c -> if (c.moveToFirst()) scheduleKnown = c.getInt(0) }
+            db.rawQuery("SELECT COUNT(*) FROM PostOfficeInformation WHERE (DeletedAt IS NULL OR DeletedAt='') AND TRIM(COALESCE(OpenHours,''))!=''", null)
+                .use { c -> if (c.moveToFirst()) hoursKnown = c.getInt(0) }
+        }
         val metrics = achievementMetrics()
         val summary = AchievementEngine.compute(metrics)
         return DashboardData(
-            counts, completion, pm, prov, summary.items, logs, favoriteCount(), located,
+            counts, completion, pm, prov, summary.items, logs, favoriteCount(), scheduleKnown, hoursKnown,
             achievementSummary = summary, streakCurrent = metrics.streakCurrent, activeDays = metrics.activeDays,
         )
     }
@@ -904,7 +906,7 @@ class Repository(private val helper: StampDb) {
         "province" to "Province", "city" to "City", "county" to "County",
         "sitename" to "Sitename", "zipcode" to "ZipCode", "jinrong" to "Jinrong",
         "address" to "Address", "phone" to "Phone", "time" to "Time",
-        "site_suffix" to "SiteSuffix",
+        "site_suffix" to "SiteSuffix", "open_hours" to "OpenHours",
     )
 
     /** 旧版局域网协议兼容（v3 客户端使用 LanClient 智能合并）。 */
@@ -953,6 +955,7 @@ class Repository(private val helper: StampDb) {
                 "status_jing" -> values.put("Status_jing", value?.toIntOrNull() ?: 0)
                 "note" -> if (value == null) values.putNull("Note") else values.put("Note", value)
                 "jing_information" -> if (value == null) values.putNull("JingInformation") else values.put("JingInformation", value)
+                "jing_cards" -> if (value == null) values.putNull("JingCards") else values.put("JingCards", value)
             }
         }
         if (existing != null) {

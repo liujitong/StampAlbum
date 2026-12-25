@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from app import db, geo, repo
+from app import db, repo
 from app.config import load_settings
 from app.ui import theme
 
@@ -37,13 +37,15 @@ def window(qapp, seeded_db, tmp_path):
 
 
 def test_all_pages_navigate_and_render(window, qapp):
-    for key in ["dashboard", "offices", "map", "stats", "achievements", "gallery", "sync", "update", "settings"]:
+    for key in ["dashboard", "offices", "stats", "achievements", "gallery", "sync", "update", "settings"]:
         window.navigate(key)
         qapp.processEvents()
         assert window.stackedWidget.currentWidget() is window.pages[key]
         pixmap = window.grab()
         assert not pixmap.isNull()
     assert window.pages["dashboard"].ring._value >= 0
+    assert "map" not in window.pages
+    assert len(window._key_order) == 8
 
 
 def test_offices_detail_favorite_edit_and_add(window, qapp, seeded_db):
@@ -75,28 +77,75 @@ def test_offices_detail_favorite_edit_and_add(window, qapp, seeded_db):
     assert dialog.data()[3] == "测试新网点"
 
 
-def test_map_geocode_markers_and_focus(window, qapp, seeded_db):
-    window.navigate("map")
-    page = window.pages["map"]
-    geo.batch_geocode(seeded_db, only_missing=True)
-    window.ctx.notify_data_changed()
+def test_week_schedule_scene_editor_and_rename(window, qapp, seeded_db):
+    from PySide6.QtWidgets import QFrame
+    from app import scenes
+    from app.ui.offices_page import DayToggle, OfficeEditDialog, SceneEditor, WeekScheduleBar
+    window.navigate("offices")
+    page = window.pages["offices"]
     qapp.processEvents()
-    page.reload_markers()
+    page.table.selectRow(0)
     qapp.processEvents()
-    assert len(page.map_widget.markers) == 3
-    page.map_widget.fit_markers()
-    widget = page.map_widget
-    # 屏幕坐标与经纬度互转一致
-    sx, sy = widget._screen_of(115.89, 28.68)
-    lng, lat = widget._lnglat_of(sx, sy)
-    assert abs(lng - 115.89) < 0.01 and abs(lat - 28.68) < 0.01
-    office = page.map_widget.markers[0]["id"]
-    page.focus_office(office)
+    assert page.current_id is not None
+    conn = db.connect(seeded_db)
+    office = repo.get_office(conn, page.current_id)
+    conn.close()
+    # 周一到周日 7 个色块，未知/休息/营业三态提示
+    bar = WeekScheduleBar([1, 0, None, 1, 1, 1, 0], "周一至周六 09:00-17:00")
+    blocks = bar.findChildren(QFrame, "DayScheduleBox")
+    assert len(blocks) == 7
+    tips = [b.toolTip() for b in blocks]
+    assert "周一：营业" in tips[0] and "周二：休息" in tips[1] and "周三：未知" in tips[2]
+    assert "周四：营业" in tips[3] and "周日：休息" in tips[6]
+    # 编辑弹窗：7 个开关可循环切换、营业时间可填写
+    dialog = OfficeEditDialog(office)
+    assert len(dialog.day_toggles) == 7
+    toggle = DayToggle("周一", None)
+    assert "未知" in toggle.text()
+    toggle._cycle(); assert toggle.flag == 1 and "营业" in toggle.text()
+    toggle._cycle(); assert toggle.flag == 0 and "休息" in toggle.text()
+    for i, item in enumerate(dialog.day_toggles):
+        item.flag = 1 if i < 6 else 0
+    dialog.hours_edit.setText("09:00-17:00")
+    assert dialog.open_days() == [1, 1, 1, 1, 1, 1, 0]
+    assert dialog.values()[-1] == "周一至周六 09:00-17:00"
+    # 景戳信息自动拆分计数并填写每个景图的戳卡名称
+    editor = SceneEditor("滕王阁、八一纪念馆/滕王阁", None)
+    assert "识别到 2 种景图" in editor.summary_label.text() and "合计 3 枚" in editor.summary_label.text()
+    assert list(editor.rows) == ["滕王阁", "八一纪念馆"]
+    editor.rows["滕王阁"].setText("纪念戳卡·滕王阁")
+    editor.update_text("滕王阁、八一纪念馆/滕王阁、叶坪")
+    assert editor.card_map()["滕王阁"] == "纪念戳卡·滕王阁"
+    assert "识别到 3 种景图" in editor.summary_label.text()
+    # 景戳信息与景图戳卡名一起保存
+    from PySide6.QtWidgets import QCheckBox, QLineEdit as QtLineEdit
+    from qfluentwidgets import ComboBox, LineEdit
+    jing_edit = QtLineEdit("滕王阁、八一纪念馆/滕王阁")
+    note_edit = LineEdit()
+    note_edit.setText("测试备注")
+    page._save_postmark(QCheckBox(), ComboBox(), note_edit, jing_edit, scene_editor=editor)
+    conn = db.connect(seeded_db)
+    saved = repo.get_office(conn, page.current_id)
+    conn.close()
+    assert saved["JingCards"]
+    assert scenes.parse_cards(saved["JingCards"])["滕王阁"] == "纪念戳卡·滕王阁"
+    # 图片改名（直接走仓储并刷新画廊）
+    conn = db.connect(seeded_db)
+    img = repo.list_images(conn, page.current_id)[0]
+    assert repo.rename_image(conn, img["ID"], "日戳·首枚") is True
+    conn.close()
+    window.navigate("gallery")
     qapp.processEvents()
-    assert page.selected_id == office
-    assert page.selected_card.isVisible() or page.selected_card.isVisibleTo(page)
-    page.map_widget.zoom_by(1)
-    page.map_widget.zoom_by(-1)
+    gallery = window.pages["gallery"]
+    assert gallery._total == 1
+    gallery.search_edit.setText("日戳·首枚")
+    gallery._reset()
+    qapp.processEvents()
+    assert gallery._total == 1
+    gallery.search_edit.setText("不存在")
+    gallery._reset()
+    qapp.processEvents()
+    assert gallery._total == 0
 
 
 def test_stats_and_gallery(window, qapp):
@@ -118,10 +167,6 @@ def test_stats_and_gallery(window, qapp):
     qapp.processEvents()
     gallery = window.pages["gallery"]
     assert gallery._total == 1 and len(gallery._cards) == 1
-    gallery.search_edit.setText("不存在")
-    gallery._reset()
-    qapp.processEvents()
-    assert len(gallery._cards) == 0
 
 
 def test_sync_page_lan_toggle_and_tabs(window, qapp):
@@ -182,14 +227,23 @@ def test_update_page_tree_selection_and_schedule(window, qapp):
     page._poll()
 
 
-def test_settings_theme_and_save_key(window, qapp):
+def test_settings_theme_update_source_and_data(window, qapp):
     window.navigate("settings")
     page = window.pages["settings"]
     qapp.processEvents()
-    page.key_edit.setText("test-key-123")
-    page._save_key()
-    assert window.ctx.settings["amap_key"] == "test-key-123"
-    assert page.key_status.text() == "已配置"
+    # 地图设置已彻底移除，更新源可切换
+    assert not hasattr(page, "key_edit") and not hasattr(page, "map_style_combo")
+    assert "amap_key" not in window.ctx.settings and "map_style" not in window.ctx.settings
+    page.update_source_combo.setCurrentIndex(2)
+    qapp.processEvents()
+    assert window.ctx.settings["app_update_source"] == "github"
+    page.update_source_combo.setCurrentIndex(1)
+    qapp.processEvents()
+    assert window.ctx.settings["app_update_source"] == "gitee"
+    page.auto_check_update.setChecked(False)
+    assert window.ctx.settings["app_auto_check"] is False
+    page.auto_check_update.setChecked(True)
+    assert window.ctx.settings["app_auto_check"] is True
     page.theme_combo.setCurrentIndex(1)
     qapp.processEvents()
     assert window.ctx.settings["theme"] == "dark"

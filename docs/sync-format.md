@@ -16,7 +16,7 @@ PC 端 `pc/app/sync.py` 与安卓端 `data/SyncManager.kt` 互通，`VERSION = 2
 {
   "format": "stamp-album-sync",
   "version": 2,
-  "app_version": "3.0.0",
+  "app_version": "3.2.0",
   "device_id": "设备唯一 ID",
   "device_name": "设备名",
   "exported_at": "2026-12-23T05:00:00.000Z",
@@ -32,9 +32,10 @@ PC 端 `pc/app/sync.py` 与安卓端 `data/SyncManager.kt` 互通，`VERSION = 2
 
 ## 记录字段（JSONL，每行一条 JSON）
 
-- **offices**：`uid, province, city, county, sitename, zipcode, jinrong, address, phone, time, site_suffix, update_time, updated_at, deleted_at, latitude, longitude, geo_precision, favorite`
-- **postmarks**：`uid, office_uid, status_ri, status_jing, note, jing_information, update_time, updated_at, deleted_at`
-- **images**：`uid, office_uid, sha256, size, updated_at, deleted_at`（图片二进制在 `images/<uid>.<ext>`；压缩图片导出时按缩略副本重新计算 sha256）
+- **offices**：`uid, province, city, county, sitename, zipcode, jinrong, address, phone, time, site_suffix, update_time, updated_at, deleted_at, favorite, open_days`（周一至周日 7 项：1 营业 / 0 休息 / null 未知）, `open_hours`（官网营业时间）
+- **postmarks**：`uid, office_uid, status_ri, status_jing, note, jing_information, jing_cards`（景图→戳卡名称 JSON 字符串）, `update_time, updated_at, deleted_at`
+- **images**：`uid, office_uid, sha256, size, updated_at, deleted_at, name`（自定义图片名称，可空）（图片二进制在 `images/<uid>.<ext>`；压缩图片导出时按缩略副本重新计算 sha256）
+- **旧包兼容**：v3.2 以前的包不含 `open_days`/`open_hours`/`jing_cards`/`name`；导入时字段缺失表示沿用本机值，字段存在但为空字符串表示显式清空（图片改名同样适用）。
 
 ## 合并规则
 

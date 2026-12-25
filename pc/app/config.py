@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "邮戳集邮册"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 SYNC_FORMAT_VERSION = 2
 
 
@@ -41,7 +41,7 @@ def resource_path(name: str) -> Path:
 
 
 def bundled_data_path(name: str) -> Path:
-    """读取随程序分发的数据文件（如省市区县中心点）。"""
+    """读取随程序分发的数据文件（如省市区县行政区划）。"""
     base = Path(getattr(sys, "_MEIPASS", app_root()))
     candidates = [
         Path(__file__).resolve().parent / "data" / name,
@@ -72,7 +72,7 @@ def settings_path() -> Path:
 
 
 def cache_root() -> Path:
-    """缓存（地图瓦片等）只保存在程序目录下的 cache/。"""
+    """缓存（更新包等）只保存在程序目录下的 cache/。"""
     folder = home_root() / "cache"
     folder.mkdir(parents=True, exist_ok=True)
     return folder
@@ -93,8 +93,8 @@ DEFAULT_SETTINGS = {
     "theme": "light",
     "page_size": 20,
     "font_scale": 100,
-    "map_style": "vector",
-    "amap_key": "",
+    "app_update_source": "auto",
+    "app_auto_check": True,
     "update_concurrency": 4,
     "update_mode": "smart",
     "auto_update_enabled": False,

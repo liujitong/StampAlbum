@@ -102,7 +102,9 @@ def test_stats_overview_structure(seeded_db):
         assert cov["counties_total"] == 3 and cov["counties_collected"] == 2
         assert cov["cities_total"] == 2 and cov["cities_collected"] == 1
         assert cov["provinces_lit"] == 1
-        assert overview["achievements"]["total"] >= 60
+        assert overview["achievements"]["total"] == 92
+        assert "hours_known" in cov and "schedule_known" in cov
+        assert "located" not in cov
     finally:
         conn.close()
 
@@ -119,16 +121,18 @@ def test_settings_cache_backups_only_in_program_dir(tmp_path, monkeypatch):
     assert config.backups_dir() == home / "backups"
     assert config.log_path() == home / "error.log"
     settings = config.load_settings()
-    settings["amap_key"] = "unit-test-key"
+    settings["app_update_source"] = "github"
     config.save_settings(settings)
     assert (home / "settings.json").exists()
-    assert config.load_settings()["amap_key"] == "unit-test-key"
+    assert config.load_settings()["app_update_source"] == "github"
     assert config.cache_root().parent == home
     # 不再写入 APPDATA / LOCALAPPDATA
     assert not (fake_appdata / "StampAlbum").exists()
     assert not (fake_local / "StampAlbum").exists()
-    # 默认设置写回后不会丢失未知字段之外的值
-    config.save_settings({"theme": "dark"})
-    assert (home / "settings.json").exists()
+    # 旧版遗留的地图设置项不会再写回配置文件
+    config.save_settings({"theme": "dark", "amap_key": "legacy-key", "map_style": "satellite"})
+    raw = (home / "settings.json").read_text(encoding="utf-8")
+    assert "amap_key" not in raw and "map_style" not in raw
+    assert config.load_settings()["theme"] == "dark"
     monkeypatch.delenv("STAMPALBUM_HOME", raising=False)
     assert config.settings_path().parent == config.app_root()

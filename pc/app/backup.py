@@ -155,7 +155,8 @@ def export_csv(conn: sqlite3.Connection, csv_path: str | Path) -> int:
         '''SELECT p."ID", p."Province", p."City", p."County", p."Sitename", p."SiteSuffix",
                   p."ZipCode", p."Address", p."Jinrong", p."Phone", p."Time",
                   COALESCE(pm."Status_ri", 0), COALESCE(pm."Status_jing", 0), pm."Note", pm."JingInformation",
-                  p."Favorite", p."Latitude", p."Longitude", p."GeoPrecision", p."UpdatedAt"
+                  p."Favorite", p."OpenMon", p."OpenTue", p."OpenWed", p."OpenThu", p."OpenFri",
+                  p."OpenSat", p."OpenSun", p."OpenHours", pm."JingCards", p."UpdatedAt"
            FROM "PostOfficeInformation" p
            LEFT JOIN "Postmark" pm ON p."ID" = pm."PostOfficeID" AND pm."DeletedAt" IS NULL
            WHERE p."DeletedAt" IS NULL
@@ -167,15 +168,17 @@ def export_csv(conn: sqlite3.Connection, csv_path: str | Path) -> int:
         writer = csv.writer(handle)
         writer.writerow([
             "ID", "省", "市", "区县", "网点名称", "名称后缀", "邮编", "地址", "金融业务", "电话", "营业时间",
-            "日戳状态", "景戳状态(0未集/1已集/2无景戳)", "备注", "景戳信息", "收藏", "纬度", "经度",
-            "定位精度", "更新时间",
+            "日戳状态", "景戳状态(0未集/1已集/2无景戳)", "备注", "景戳信息", "收藏",
+            "周一", "周二", "周三", "周四", "周五", "周六", "周日", "营业时间明细", "景图戳卡", "更新时间",
         ])
+        day_text = {1: "营业", 0: "休息"}
         for row in rows:
             writer.writerow([
                 row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10],
                 "已集" if row[11] == 1 else "未集",
                 {0: "未集", 1: "已集", 2: "无景戳"}.get(row[12], "未集"),
                 row[13] or "", row[14] or "", "是" if row[15] else "否",
-                row[16], row[17], row[18] or "", row[19] or "",
+                *[day_text.get(row[i], "") if row[i] is not None else "" for i in range(16, 23)],
+                row[23] or "", row[24] or "", row[25] or "",
             ])
     return len(rows)

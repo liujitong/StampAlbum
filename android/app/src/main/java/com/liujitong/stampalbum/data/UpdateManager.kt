@@ -326,7 +326,7 @@ object UpdateManager {
         if (!status.due) return false
         val provinces = repo.provinces()
         val jobs = if (prefs.getString("auto_update_scope", "imported") == "all" || provinces.isEmpty()) {
-            Geo.provinces(context).map { UpdateJob(it.name) }
+            Regions.provinces(context).map { UpdateJob(it.name) }
         } else provinces.map { UpdateJob(it) }
         if (jobs.isEmpty()) return false
         val started = start(context, repo, jobs, mode, concurrency, false, onChange)

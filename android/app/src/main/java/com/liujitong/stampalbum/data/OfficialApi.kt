@@ -15,6 +15,7 @@ data class OfficialFields(
     val province: String, val city: String, val county: String, val sitename: String,
     val suffix: String, val zipcode: String, val address: String,
     val jinrong: String, val phone: String, val time: String,
+    val openDays: List<Int?>, val openHours: String,
 )
 
 data class ImportStats(val imported: Int, val skipped: Int)
@@ -45,7 +46,7 @@ object OfficialApi {
             connection.connectTimeout = 12000
             connection.readTimeout = 20000
             connection.doOutput = true
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) StampAlbum/3.0")
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) StampAlbum/3.2")
             connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
             connection.setRequestProperty(
                 "Referer",
@@ -142,18 +143,24 @@ object OfficialApi {
             ?: list.firstOrNull()
     }
 
-    fun fields(item: JSONObject): OfficialFields = OfficialFields(
-        province = item.optString("province").trim(),
-        city = item.optString("cities").trim(),
-        county = item.optString("county").trim(),
-        sitename = item.optString("sitename").trim(),
-        suffix = item.optString("sitenameSuffix").trim(),
-        zipcode = item.optString("zipcode").trim(),
-        address = item.optString("address").trim(),
-        jinrong = item.optString("flagjr").ifBlank { "否" },
-        phone = item.optString("phone").trim(),
-        time = businessHours(item.optJSONArray("dayFlags")),
-    )
+    fun fields(item: JSONObject): OfficialFields {
+        val flags = Schedule.parseFlagsFromJson(item.optJSONArray("dayFlags"))
+        val hours = Schedule.pickOfficialHours(item)
+        return OfficialFields(
+            province = item.optString("province").trim(),
+            city = item.optString("cities").trim(),
+            county = item.optString("county").trim(),
+            sitename = item.optString("sitename").trim(),
+            suffix = item.optString("sitenameSuffix").trim(),
+            zipcode = item.optString("zipcode").trim(),
+            address = item.optString("address").trim(),
+            jinrong = item.optString("flagjr").ifBlank { "否" },
+            phone = item.optString("phone").trim(),
+            time = Schedule.summarize(flags, hours),
+            openDays = flags,
+            openHours = hours,
+        )
+    }
 
     fun naturalKey(p: String?, c: String?, co: String?, name: String?): String =
         listOf(p, c, co, name).joinToString("|") { (it ?: "").trim() }
@@ -183,10 +190,11 @@ object OfficialApi {
         try {
             val byKey = mutableMapOf<String, Long>()
             val byShort = mutableMapOf<String, Long>()
-            val rows = mutableListOf<Pair<Long, Map<String, String?>>>()
+            val rows = mutableListOf<Pair<Long, Map<String, Any?>>>()
+            val flagSelect = Schedule.DAY_COLUMNS.joinToString(", ")
             val sql = StringBuilder(
                 "SELECT ID, Province, City, County, Sitename, ZipCode, Jinrong, Address, Phone, Time, SiteSuffix, " +
-                    "UpdatedAt FROM PostOfficeInformation WHERE DeletedAt IS NULL AND Province=?"
+                    "UpdatedAt, OpenHours, $flagSelect FROM PostOfficeInformation WHERE DeletedAt IS NULL AND Province=?"
             )
             val args = mutableListOf(scopeProvince)
             if (scopeCity.isNotBlank()) { sql.append(" AND City=?"); args.add(scopeCity) }
@@ -198,17 +206,21 @@ object OfficialApi {
                     val key = naturalKey(p, ci, co, sn)
                     byKey.putIfAbsent(key, id)
                     byShort.putIfAbsent("${(co ?: "").trim()}|${(sn ?: "").trim()}", id)
+                    val flagValues: List<Int?> = Schedule.DAY_COLUMNS.indices.map { i ->
+                        if (c.isNull(13 + i)) null else c.getInt(13 + i)
+                    }
                     rows.add(id to mapOf(
                         "zipcode" to c.getString(5), "jinrong" to c.getString(6), "address" to c.getString(7),
                         "phone" to c.getString(8), "time" to c.getString(9), "site_suffix" to c.getString(10),
-                        "updated_at" to c.getString(11),
+                        "updated_at" to c.getString(11), "open_hours" to c.getString(12),
+                        "open_days" to flagValues,
                     ))
                 }
             }
             val known = byKey.values.toSet()
             val columns = mapOf(
                 "zipcode" to "ZipCode", "jinrong" to "Jinrong", "address" to "Address",
-                "phone" to "Phone", "time" to "Time", "site_suffix" to "SiteSuffix",
+                "phone" to "Phone", "site_suffix" to "SiteSuffix",
             )
             for (item in items) {
                 val f = fields(item)
@@ -221,21 +233,38 @@ object OfficialApi {
                     val current = rows.firstOrNull { it.first == existingId }?.second ?: emptyMap()
                     val incoming = mapOf(
                         "zipcode" to f.zipcode, "jinrong" to f.jinrong, "address" to f.address,
-                        "phone" to f.phone, "time" to f.time, "site_suffix" to f.suffix,
+                        "phone" to f.phone, "site_suffix" to f.suffix,
                     )
-                    val changes = mutableListOf<Pair<String, String>>()
+                    val cv = ContentValues()
+                    var changed = false
                     incoming.forEach { (k, v) ->
-                        val old = (current[k] ?: "").trim()
+                        val old = (current[k] as? String ?: "").trim()
                         if (v.isNotBlank() && v != old) {
-                            if (k == "time" && v == "未知") return@forEach
-                            changes.add(columns[k]!! to v)
+                            cv.put(columns[k]!!, v); changed = true
                         }
                     }
-                    if (changes.isNotEmpty()) {
+                    val currentHours = (current["open_hours"] as? String ?: "").trim()
+                    val effectiveHours = if (f.openHours.isNotBlank()) f.openHours else currentHours
+                    if (f.openHours.isNotBlank() && f.openHours != currentHours) {
+                        cv.put("OpenHours", f.openHours); changed = true
+                    }
+                    val oldTime = (current["time"] as? String ?: "").trim()
+                    val currentFlags = current["open_days"] as? List<Int?> ?: Schedule.emptyFlags()
+                    if (Schedule.flagsKnown(f.openDays)) {
+                        if (f.openDays != currentFlags) {
+                            f.openDays.forEachIndexed { i, flag ->
+                                if (flag == null) cv.putNull(Schedule.DAY_COLUMNS[i]) else cv.put(Schedule.DAY_COLUMNS[i], flag)
+                            }
+                            changed = true
+                        }
+                        val summary = Schedule.summarize(f.openDays, effectiveHours)
+                        if (summary.isNotBlank() && summary != oldTime) { cv.put("Time", summary); changed = true }
+                    } else if (f.time.isNotBlank() && f.time != "未知" && f.time != oldTime) {
+                        cv.put("Time", f.time); changed = true
+                    }
+                    if (changed) {
                         stats.updated++
                         if (!dryRun) {
-                            val cv = ContentValues()
-                            changes.forEach { (col, v) -> cv.put(col, v) }
                             cv.put("Update_time", today); cv.put("UpdatedAt", now)
                             db.update("PostOfficeInformation", cv, "ID=?", arrayOf(existingId.toString()))
                         }
@@ -251,6 +280,10 @@ object OfficialApi {
                         put("Phone", f.phone.ifBlank { null }); put("Time", f.time)
                         put("SiteSuffix", f.suffix.ifBlank { null }); put("Update_time", today)
                         put("UID", uid); put("UpdatedAt", now); put("Favorite", 0)
+                        if (f.openHours.isNotBlank()) put("OpenHours", f.openHours) else putNull("OpenHours")
+                        f.openDays.forEachIndexed { i, flag ->
+                            if (flag == null) putNull(Schedule.DAY_COLUMNS[i]) else put(Schedule.DAY_COLUMNS[i], flag)
+                        }
                     }
                     val newId = db.insert("PostOfficeInformation", null, cv)
                     val pm = ContentValues().apply {
@@ -263,7 +296,7 @@ object OfficialApi {
             if (mode == "full") {
                 for (row in rows) {
                     if (row.first in known) continue
-                    val suffix = (row.second["site_suffix"] ?: "").trim()
+                    val suffix = ((row.second["site_suffix"] as? String) ?: "").trim()
                     if (suffix.contains(MISSING_MARK)) continue
                     stats.missing++
                     if (!dryRun) {

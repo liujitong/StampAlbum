@@ -34,7 +34,7 @@ args = [
     f"--specpath={APP_ROOT / 'build'}",
     f"--add-data={RES / '邮戳 (1).png'};resources",
     f"--add-data={RES / '邮戳.ico'};resources",
-    # v3：内置全国省/市/区县中心点，供地图离线定位使用
+    # 内置全国省/市/区县行政区划，供筛选与官网更新任务使用
     f"--add-data={ROOT / 'app' / 'data' / 'china_regions.json'};app/data",
 ]
 

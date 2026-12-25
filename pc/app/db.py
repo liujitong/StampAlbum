@@ -5,8 +5,9 @@
 - UpdatedAt：UTC ISO 时间，最后修改优先
 - DeletedAt：软删除标记，保证删除操作可以同步
 - 图片 SHA256：用于同步去重
-- v3：网点坐标（Latitude/Longitude/GeoPrecision/GeocodedAt）、收藏标记 Favorite、
-      本地同步/更新日志表 SyncLog
+- v3：收藏标记 Favorite、本地同步/更新日志表 SyncLog
+- v4：周一至周日营业标记（OpenMon..OpenSun）、官网营业时间 OpenHours、
+      景图戳卡命名 JingCards、图片自定义名称 Image.Name（不再新增地图坐标列）
 """
 from __future__ import annotations
 
@@ -18,7 +19,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-SCHEMA_VERSION = 3
+from . import schedule
+
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS "PostOfficeInformation" (
@@ -69,22 +72,23 @@ CREATE TABLE IF NOT EXISTS "ImageMeta" (
     "Size" INTEGER NOT NULL DEFAULT 0,
     "UpdatedAt" TEXT,
     "DeletedAt" TEXT,
-    "HasBlob" INTEGER NOT NULL DEFAULT 0
+    "HasBlob" INTEGER NOT NULL DEFAULT 0,
+    "Name" TEXT
 );
 """
 
 TRIGGER_SQL = """
 CREATE TRIGGER IF NOT EXISTS "trg_img_meta_ai" AFTER INSERT ON "Image" BEGIN
-    INSERT OR REPLACE INTO "ImageMeta" ("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob")
+    INSERT OR REPLACE INTO "ImageMeta" ("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob","Name")
     SELECT NEW."UID", NEW."PostOfficeUID", NEW."SHA256", COALESCE(LENGTH(NEW."img"), 0), NEW."UpdatedAt",
-           NEW."DeletedAt", CASE WHEN NEW."img" IS NOT NULL THEN 1 ELSE 0 END
+           NEW."DeletedAt", CASE WHEN NEW."img" IS NOT NULL THEN 1 ELSE 0 END, NEW."Name"
     WHERE NEW."UID" IS NOT NULL;
 END;
 CREATE TRIGGER IF NOT EXISTS "trg_img_meta_au" AFTER UPDATE ON "Image" BEGIN
     DELETE FROM "ImageMeta" WHERE "UID" = OLD."UID";
-    INSERT OR REPLACE INTO "ImageMeta" ("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob")
+    INSERT OR REPLACE INTO "ImageMeta" ("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob","Name")
     SELECT NEW."UID", NEW."PostOfficeUID", NEW."SHA256", COALESCE(LENGTH(NEW."img"), 0), NEW."UpdatedAt",
-           NEW."DeletedAt", CASE WHEN NEW."img" IS NOT NULL THEN 1 ELSE 0 END
+           NEW."DeletedAt", CASE WHEN NEW."img" IS NOT NULL THEN 1 ELSE 0 END, NEW."Name"
     WHERE NEW."UID" IS NOT NULL;
 END;
 CREATE TRIGGER IF NOT EXISTS "trg_img_meta_ad" AFTER DELETE ON "Image" BEGIN
@@ -97,7 +101,6 @@ INDEX_SQL = [
     'CREATE INDEX IF NOT EXISTS "idx_poi_city" ON "PostOfficeInformation" ("City")',
     'CREATE INDEX IF NOT EXISTS "idx_poi_county" ON "PostOfficeInformation" ("County")',
     'CREATE INDEX IF NOT EXISTS "idx_poi_sitename" ON "PostOfficeInformation" ("Sitename")',
-    'CREATE INDEX IF NOT EXISTS "idx_poi_geo" ON "PostOfficeInformation" ("Latitude", "Longitude")',
     'CREATE INDEX IF NOT EXISTS "idx_pm_office" ON "Postmark" ("PostOfficeID")',
     'CREATE INDEX IF NOT EXISTS "idx_img_office" ON "Image" ("PostOfficeID")',
     'CREATE INDEX IF NOT EXISTS "idx_img_office_sha" ON "Image" ("PostOfficeUID", "SHA256")',
@@ -109,12 +112,17 @@ INDEX_SQL = [
     'CREATE INDEX IF NOT EXISTS "idx_poi_favorite" ON "PostOfficeInformation" ("Favorite")',
 ]
 
+# 仅保留业务新增列；v3 旧库里的 Latitude/Longitude 等地图列原样保留但不读取、不写入。
 OFFICE_EXTRA_COLUMNS = [
-    ("Latitude", "REAL"),
-    ("Longitude", "REAL"),
-    ("GeoPrecision", "TEXT"),
-    ("GeocodedAt", "TEXT"),
     ("Favorite", "INTEGER NOT NULL DEFAULT 0"),
+    ("OpenMon", "INTEGER"),
+    ("OpenTue", "INTEGER"),
+    ("OpenWed", "INTEGER"),
+    ("OpenThu", "INTEGER"),
+    ("OpenFri", "INTEGER"),
+    ("OpenSat", "INTEGER"),
+    ("OpenSun", "INTEGER"),
+    ("OpenHours", "TEXT"),
 ]
 
 
@@ -208,8 +216,14 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     report = {"offices": 0, "postmarks": 0, "images": 0, "hashed": 0,
+              "schedules": 0, "schema_before": 0,
               "orphan_postmarks": 0, "orphan_images": 0, "wal": False}
     try:
+        try:
+            row = conn.execute("PRAGMA user_version").fetchone()
+            report["schema_before"] = int(row[0] if row else 0)
+        except Exception:
+            report["schema_before"] = 0
         try:
             mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
             report["wal"] = bool(mode and str(mode[0]).lower() == "wal")
@@ -226,29 +240,59 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
         _ensure_column(conn, "Postmark", "PostOfficeUID", "TEXT")
         _ensure_column(conn, "Postmark", "UpdatedAt", "TEXT")
         _ensure_column(conn, "Postmark", "DeletedAt", "TEXT")
+        _ensure_column(conn, "Postmark", "JingCards", "TEXT")
         _ensure_column(conn, "Image", "UID", "TEXT")
         _ensure_column(conn, "Image", "PostOfficeUID", "TEXT")
         _ensure_column(conn, "Image", "SHA256", "TEXT")
         _ensure_column(conn, "Image", "UpdatedAt", "TEXT")
         _ensure_column(conn, "Image", "DeletedAt", "TEXT")
+        _ensure_column(conn, "Image", "Name", "TEXT")
+        _ensure_column(conn, "ImageMeta", "Name", "TEXT")
+        # 触发器定义升级（旧库同名触发器需重建，才能把 Name 同步进轻量索引）
+        for trigger in ("trg_img_meta_ai", "trg_img_meta_au", "trg_img_meta_ad"):
+            conn.execute(f'DROP TRIGGER IF EXISTS "{trigger}"')
         conn.executescript(TRIGGER_SQL)
 
         now = utc_now()
 
-        # 1) 网点：补齐 UID / UpdatedAt / Favorite
+        # 1) 网点：补齐 UID / UpdatedAt / Favorite，并从旧版 Time 文本无损回填 7 天营业标记
         rows = conn.execute(
-            'SELECT "ID", "Update_time", "UID", "UpdatedAt", "Favorite" FROM "PostOfficeInformation"'
+            'SELECT "ID", "Update_time", "UID", "UpdatedAt", "Favorite", "Time", '
+            + ", ".join(f'"{column}"' for column in schedule.DAY_COLUMNS)
+            + ', "OpenHours" FROM "PostOfficeInformation"'
         ).fetchall()
         for row in rows:
             uid = row["UID"] or uuid.uuid4().hex
             updated = row["UpdatedAt"] or date_to_timestamp(row["Update_time"], now)
             favorite = row["Favorite"]
+            changed = False
             if uid != row["UID"] or updated != row["UpdatedAt"] or favorite is None:
                 conn.execute(
                     'UPDATE "PostOfficeInformation" SET "UID" = ?, "UpdatedAt" = ?, "Favorite" = ? WHERE "ID" = ?',
                     (uid, updated, int(favorite or 0), row["ID"]),
                 )
                 report["offices"] += 1
+            flags = schedule.row_flags(row)
+            hours = schedule.normalize_hours(row["OpenHours"])
+            if not schedule.flags_known(flags):
+                parsed = schedule.parse_day_flags_from_text(row["Time"])
+                legacy = schedule.normalize_hours(row["Time"])
+                if schedule.flags_known(parsed):
+                    assignments = ", ".join(f'"{column}" = ?' for column in schedule.DAY_COLUMNS)
+                    conn.execute(
+                        f'UPDATE "PostOfficeInformation" SET {assignments}, "OpenHours" = ?, "UpdatedAt" = ? WHERE "ID" = ?',
+                        [*parsed, hours or "", now, row["ID"]],
+                    )
+                    changed = True
+                elif not hours and legacy and legacy != "未知":
+                    # 只有自由文本营业时间、没有星期标记：原文保留到 OpenHours，Time 字段不动
+                    conn.execute(
+                        'UPDATE "PostOfficeInformation" SET "OpenHours" = ?, "UpdatedAt" = ? WHERE "ID" = ?',
+                        (legacy, now, row["ID"]),
+                    )
+                    changed = True
+            if changed:
+                report["schedules"] += 1
         conn.commit()
 
         # 2) 跑戳记录：补齐 UID / PostOfficeUID / UpdatedAt
@@ -302,13 +346,13 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
         try:
             img_count = conn.execute('SELECT COUNT(*) FROM "Image" WHERE "UID" IS NOT NULL').fetchone()[0]
             meta_count = conn.execute('SELECT COUNT(*) FROM "ImageMeta"').fetchone()[0]
-            if img_count != meta_count:
+            if img_count != meta_count or report["schema_before"] < 4:
                 conn.execute('DELETE FROM "ImageMeta"')
                 conn.execute(
                     'INSERT OR REPLACE INTO "ImageMeta" '
-                    '("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob") '
+                    '("UID","PostOfficeUID","SHA256","Size","UpdatedAt","DeletedAt","HasBlob","Name") '
                     'SELECT "UID", "PostOfficeUID", "SHA256", COALESCE(LENGTH("img"), 0), "UpdatedAt", '
-                    '"DeletedAt", CASE WHEN "img" IS NOT NULL THEN 1 ELSE 0 END '
+                    '"DeletedAt", CASE WHEN "img" IS NOT NULL THEN 1 ELSE 0 END, "Name" '
                     'FROM "Image" WHERE "UID" IS NOT NULL'
                 )
                 conn.commit()

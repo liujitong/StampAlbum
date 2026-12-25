@@ -24,17 +24,22 @@ def test_export_manifest_v2_and_stored_images(seeded_db, tmp_path):
         assert len(image_names) == 1
         assert infos[image_names[0]].compress_type == zipfile.ZIP_STORED
         offices = [json.loads(line) for line in zf.read("data/offices.jsonl").decode().splitlines()]
-        assert {"latitude", "longitude", "geo_precision", "favorite", "uid"} <= set(offices[0])
+        assert {"open_days", "open_hours", "favorite", "uid"} <= set(offices[0])
+        assert not ({"latitude", "longitude", "geo_precision"} & set(offices[0]))
         other_names = [n for n in infos if n.startswith("images/")]
         assert len(other_names) == 1
 
 
 def test_merge_roundtrip_idempotent_and_fields(seeded_db, empty_db, tmp_path):
-    # 先在源库里设置坐标、收藏、修改状态
+    # 先在源库里设置收藏、营业日程、景图戳卡名称与图片名称
     conn = db.connect(seeded_db)
     office = conn.execute('SELECT * FROM PostOfficeInformation WHERE Sitename = ?', ("公园邮政所",)).fetchone()
     repo.set_favorite(conn, office["ID"], True)
-    repo.set_office_geo(conn, office["ID"], 28.68, 115.89, "county")
+    repo.save_office_schedule(conn, office["ID"], [1, 1, 1, 1, 1, 1, 0], "周一至周六 09:00-17:00")
+    repo.save_postmark(conn, office["ID"], 1, "首枚", 1, "纪念戳",
+                       jing_cards=json.dumps({"纪念戳": "首日戳"}, ensure_ascii=False))
+    img = repo.list_images(conn, office["ID"])[0]
+    repo.rename_image(conn, img["ID"], "日戳·首枚")
     conn.close()
 
     zip_path = tmp_path / "pack.zip"
@@ -47,7 +52,12 @@ def test_merge_roundtrip_idempotent_and_fields(seeded_db, empty_db, tmp_path):
 
     conn = db.connect(empty_db)
     row = conn.execute('SELECT * FROM PostOfficeInformation WHERE Sitename = ?', ("公园邮政所",)).fetchone()
-    assert row["Favorite"] == 1 and row["Latitude"] == 28.68 and row["GeoPrecision"] == "county"
+    assert row["Favorite"] == 1
+    assert row["OpenMon"] == 1 and row["OpenSat"] == 1 and row["OpenSun"] == 0
+    assert row["OpenHours"] == "周一至周六 09:00-17:00"
+    pm = conn.execute('SELECT * FROM Postmark WHERE PostOfficeID = ?', (row["ID"],)).fetchone()
+    assert json.loads(pm["JingCards"]) == {"纪念戳": "首日戳"}
+    assert repo.list_images(conn, row["ID"])[0]["Name"] == "日戳·首枚"
     assert conn.execute('SELECT COUNT(*) FROM Image WHERE img IS NOT NULL').fetchone()[0] == 1
     conn.close()
 

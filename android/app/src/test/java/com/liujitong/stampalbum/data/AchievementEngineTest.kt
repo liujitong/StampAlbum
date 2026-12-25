@@ -30,7 +30,7 @@ class AchievementEngineTest {
             totalCollected = 72, rate = 27.5,
             provinceLit = 4, provinceClear = 1, provinceMaxCollected = 20,
             cities = 8, counties = 15, cityMaxCollected = 6,
-            located = 80, favorites = 6, images = 12, notes = 11, jingNotes = 10, triple = 1,
+            namedImages = 5, jingScenes = 10, jingCards = 2, favorites = 6, images = 12, notes = 11, jingNotes = 10, triple = 1,
             activeDays = 31, nightEvents = 2, yearsActive = 2, backupLogs = 2, syncLogs = 6,
             streakLongest = 7, streakCurrent = 3,
         )
