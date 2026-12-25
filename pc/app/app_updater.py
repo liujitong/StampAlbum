@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -16,15 +17,17 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import requests
 
 from .config import APP_VERSION
 
 GITEE_RELEASES = "https://gitee.com/api/v5/repos/liujitong/StampAlbum/releases?per_page=30"
+GITEE_WEB_RELEASES = "https://gitee.com/liujitong/StampAlbum/releases"
 GITHUB_RELEASES = "https://api.github.com/repos/liujitong/StampAlbum/releases?per_page=30"
 USER_AGENT = f"StampAlbum/{APP_VERSION} AppUpdater"
+BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 MAX_ASSET_BYTES = 300 * 1024 * 1024
 _VERSION_RE = re.compile(r"(\d+(?:\.\d+){1,3})")
 
@@ -58,6 +61,12 @@ def normalize_release(raw: dict, source: str) -> dict:
             continue
         name = str(item.get("name") or "").strip()
         url = str(item.get("browser_download_url") or "").strip()
+        api_url = str(item.get("url") or "").strip()
+        # GitHub 的 API 资产地址（api.github.com/.../releases/assets/<id> + Accept: octet-stream）
+        # 在 github.com 下载域名不可达或受限的网络里仍可用，优先使用它而不是网页下载地址。
+        if (source == "github" and api_url.startswith("https://api.github.com/")
+                and "/releases/assets/" in api_url):
+            url = api_url
         if name and _safe_https(url):
             assets.append({"name": name, "url": url, "size": int(item.get("size") or 0)})
     return {
@@ -74,14 +83,88 @@ def normalize_release(raw: dict, source: str) -> dict:
     }
 
 
+def _parse_gitee_release_html(text: str, tag: str) -> Optional[dict]:
+    """从 Gitee 发行版网页内嵌的 release JSON 中提取版本与附件（API 限流时的回退）。"""
+    marker = '"release":'
+    idx = (text or "").find(marker)
+    if idx < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, idx + len(marker))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    rel = obj.get("release") or {}
+    tag_obj = obj.get("tag") or {}
+    tag_name = str(tag_obj.get("name") or tag or "").strip()
+    assets = []
+    for item in rel.get("attach_files") or []:
+        if not isinstance(item, dict) or item.get("censor_failed"):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("cli_download_url") or "").strip()
+        if url.startswith("/"):
+            url = "https://gitee.com" + url
+        if name and _safe_https(url):
+            assets.append({"name": name, "url": url, "size": int(item.get("size") or 0)})
+    if not tag_name:
+        return None
+    return {
+        "source": "gitee",
+        "tag": tag_name,
+        "version": tag_name,
+        "name": str(rel.get("title") or tag_name).strip(),
+        "notes": str(rel.get("description") or "").strip(),
+        "published_at": str(rel.get("created_at") or "").strip(),
+        "html_url": f"{GITEE_WEB_RELEASES}/tag/{quote(tag_name, safe='')}",
+        "prerelease": bool(rel.get("is_prerelease")),
+        "draft": False,
+        "assets": assets,
+    }
+
+
+def _fetch_gitee_html(timeout: float) -> list[dict]:
+    """API 返回 403/限流时的回退：抓取 Gitee 发行版公开页面。"""
+    headers = {"User-Agent": BROWSER_UA}
+    page_timeout = max(5.0, min(float(timeout), 12.0))
+    resp = requests.get(GITEE_WEB_RELEASES, headers=headers, timeout=page_timeout)
+    resp.raise_for_status()
+    tags: list[str] = []
+    for match in re.finditer(r"/releases/tag/([^\"'#?<>\s]+)", resp.text):
+        tag = unquote(match.group(1)).strip("/")
+        if tag and tag not in tags:
+            tags.append(tag)
+    out: list[dict] = []
+    for tag in tags[:5]:
+        try:
+            detail = requests.get(f"{GITEE_WEB_RELEASES}/tag/{quote(tag, safe='')}",
+                                  headers=headers, timeout=page_timeout)
+            if not detail.ok:
+                continue
+            parsed = _parse_gitee_release_html(detail.text, tag)
+            if parsed:
+                out.append(parsed)
+        except Exception:  # noqa: BLE001
+            continue
+    if not out:
+        raise RuntimeError("Gitee 页面未解析到发行版")
+    return out
+
+
 def _fetch_json(url: str, source: str, timeout: float) -> list[dict]:
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    resp = requests.get(url, headers=headers, timeout=timeout)
-    resp.raise_for_status()
-    payload = resp.json()
-    if not isinstance(payload, list):
-        return []
-    return [normalize_release(item, source) for item in payload if isinstance(item, dict)]
+    try:
+        resp = requests.get(url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, list):
+            return []
+        return [normalize_release(item, source) for item in payload if isinstance(item, dict)]
+    except Exception:
+        if source == "gitee":
+            return _fetch_gitee_html(timeout)
+        raise
 
 
 def fetch_releases(source: str = "auto", timeout: float = 8.0) -> tuple[list[dict], list[str]]:
@@ -163,7 +246,7 @@ def check_for_update(current: str = APP_VERSION, source: str = "auto",
             result["ok"] = False
             result["error"] = "；".join(errors)[:300]
         return result
-    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates.sort(key=lambda item: (item[0], {"gitee": 2, "github": 1}.get(item[1].get("source"), 0)), reverse=True)
     _, release, asset = candidates[0]
     result.update({
         "available": True,
@@ -183,12 +266,19 @@ def parse_checksum_text(text: str) -> dict[str, str]:
     return mapping
 
 
+def _asset_headers(url: str) -> dict[str, str]:
+    headers = {"User-Agent": USER_AGENT}
+    if url.startswith("https://api.github.com/") and "/releases/assets/" in url:
+        headers["Accept"] = "application/octet-stream"
+    return headers
+
+
 def fetch_checksum_map(checksum_asset: Optional[dict], timeout: float = 15.0) -> dict[str, str]:
     if not checksum_asset:
         return {}
     if not _safe_https(checksum_asset["url"]):
         raise ValueError("校验文件下载地址不是 HTTPS")
-    resp = requests.get(checksum_asset["url"], headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    resp = requests.get(checksum_asset["url"], headers=_asset_headers(checksum_asset["url"]), timeout=timeout)
     resp.raise_for_status()
     return parse_checksum_text(resp.text)
 
@@ -217,7 +307,7 @@ def download_update(info: dict, dest_dir: str | Path,
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", name) or "StampAlbum-update.exe"
     target = dest_dir / safe_name
     part = target.with_suffix(target.suffix + ".part")
-    headers = {"User-Agent": USER_AGENT}
+    headers = _asset_headers(url)
     with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
         resp.raise_for_status()
         total = int(resp.headers.get("Content-Length") or asset.get("size") or 0)

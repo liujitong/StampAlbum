@@ -182,6 +182,40 @@ def test_app_updater_versions_assets_and_source_selection(monkeypatch):
     assert app_updater.parse_checksum_text(
         "a" * 64 + "  StampAlbum-3.2.1-PC.exe\n" + "B" * 64 + " *other.apk\ninvalid\n"
     ) == {"StampAlbum-3.2.1-PC.exe": "a" * 64, "other.apk": "b" * 64}
+    # GitHub 资产优先使用 API 地址（api.github.com 可达性更好），Gitee 保持原下载地址
+    gh = app_updater.normalize_release({
+        "tag_name": "v3.2.0",
+        "assets": [{
+            "name": "StampAlbum-3.2.0-PC.exe", "size": 12,
+            "browser_download_url": "https://github.com/o/r/releases/download/v3.2.0/StampAlbum-3.2.0-PC.exe",
+            "url": "https://api.github.com/repos/o/r/releases/assets/42",
+        }],
+    }, "github")
+    assert gh["assets"][0]["url"] == "https://api.github.com/repos/o/r/releases/assets/42"
+    assert app_updater._asset_headers(gh["assets"][0]["url"])["Accept"] == "application/octet-stream"
+    assert "Accept" not in app_updater._asset_headers("https://gitee.com/x.exe")
+    gy = app_updater.normalize_release({
+        "tag_name": "v3.2.0",
+        "assets": [{
+            "name": "StampAlbum-3.2.0-PC.exe", "size": 12,
+            "browser_download_url": "https://gitee.com/o/r/releases/download/v3.2.0/StampAlbum-3.2.0-PC.exe",
+            "url": "https://gitee.com/api/v5/repos/o/r/releases/assets/42",
+        }],
+    }, "gitee")
+    assert gy["assets"][0]["url"].startswith("https://gitee.com/o/r/")
+    # Gitee API 限流时可以从发行版网页内嵌 JSON 回退解析
+    embedded = json.dumps({"tag": {"name": "v3.2.0"}, "release": {
+        "title": "邮戳集邮册 v3.2.0", "description": "说明", "created_at": "2026-12-25T21:54:04+08:00",
+        "is_prerelease": False,
+        "attach_files": [
+            {"name": "StampAlbum-3.2.0-PC.exe", "cli_download_url": "https://gitee.com/liujitong/StampAlbum/releases/download/v3.2.0/StampAlbum-3.2.0-PC.exe"},
+            {"name": "bad.exe", "cli_download_url": "http://insecure/x.exe"},
+        ],
+    }}, ensure_ascii=False)
+    parsed = app_updater._parse_gitee_release_html("xx\"release\":" + embedded + "}</script>", "v3.2.0")
+    assert parsed["version"] == "v3.2.0" and parsed["name"] == "邮戳集邮册 v3.2.0"
+    assert [a["name"] for a in parsed["assets"]] == ["StampAlbum-3.2.0-PC.exe"]
+    assert parsed["assets"][0]["url"].startswith("https://gitee.com/")
 
     releases = [
         _release("v3.1.0", ["StampAlbum-3.1.0-PC.exe", "StampAlbum-3.1.0-Android.apk"]),
@@ -189,12 +223,15 @@ def test_app_updater_versions_assets_and_source_selection(monkeypatch):
         _release("v3.4.0", ["StampAlbum-3.4.0-PC.exe"], draft=True),
         _release("v3.2.5", ["README.md"]),
         _release("v3.2.1", assets, source="github"),
+        _release("v3.2.1", assets, source="gitee"),
         _release("v3.2.0", ["StampAlbum-3.2.0-PC.exe", "StampAlbum-3.2.0-Android.apk"]),
     ]
     monkeypatch.setattr(app_updater, "fetch_releases", lambda source="auto", timeout=8.0: (releases, []))
     result = app_updater.check_for_update("3.2.0", "auto", "pc")
     assert result["ok"] and result["available"]
     assert result["latest"]["version"] == "v3.2.1"
+    # 同一版本同时存在于 Gitee 与 GitHub 时优先 Gitee（国内下载更快）
+    assert result["latest"]["source"] == "gitee"
     assert result["asset"]["name"] == "StampAlbum-3.2.1-PC.exe"
     assert result["checksum_asset"]["name"] == "SHA256SUMS.txt"
     android = app_updater.check_for_update("3.2.0", "auto", "android")

@@ -25,6 +25,7 @@ object AppUpdater {
     const val FALLBACK_VERSION = "3.2.0"
     const val MAX_ASSET_BYTES = 300L * 1024 * 1024
     private const val UA = "StampAlbum-Android/3.2 (https://gitee.com/liujitong/StampAlbum)"
+    private const val BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
     private val VERSION_RE = Regex("(\\d{1,5})(?:\\.(\\d{1,5}))?(?:\\.(\\d{1,5}))?(?:\\.(\\d{1,5}))?")
 
     data class Asset(val name: String, val url: String, val size: Long)
@@ -79,7 +80,12 @@ object AppUpdater {
             connection.readTimeout = timeoutMs
             connection.requestMethod = "GET"
             connection.setRequestProperty("User-Agent", UA)
-            connection.setRequestProperty("Accept", "application/vnd.github+json, application/json, text/plain, */*")
+            connection.setRequestProperty(
+                "Accept",
+                if (url.startsWith("https://api.github.com/") && url.contains("/releases/assets/"))
+                    "application/octet-stream"
+                else "application/vnd.github+json, application/json, text/plain, */*",
+            )
             if (connection.url.protocol != "https") throw IllegalStateException("仅允许 HTTPS 更新源")
             val code = connection.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
@@ -97,8 +103,12 @@ object AppUpdater {
         val rawAssets = obj.optJSONArray("assets") ?: JSONArray()
         for (i in 0 until rawAssets.length()) {
             val item = rawAssets.optJSONObject(i) ?: continue
-            val url = item.optString("browser_download_url").trim()
-            val name = item.optString("name").trim().ifBlank { url.substringAfterLast('/') }
+            val browserUrl = item.optString("browser_download_url").trim()
+            val apiUrl = item.optString("url").trim()
+            // GitHub 的 API 资产地址在 github.com 下载域名受限的网络仍可用（需 Accept: octet-stream）
+            val url = if (source == "github" && apiUrl.startsWith("https://api.github.com/") &&
+                apiUrl.contains("/releases/assets/")) apiUrl else browserUrl
+            val name = item.optString("name").trim().ifBlank { browserUrl.substringAfterLast('/') }
             if (!url.startsWith("https://", ignoreCase = true) || name.isBlank()) continue
             assets.add(Asset(name, url, item.optLong("size", 0L)))
         }
@@ -146,6 +156,104 @@ object AppUpdater {
     fun pickChecksumAsset(release: Release): Asset? =
         release.assets.filter(::isChecksumAsset).minByOrNull { it.name.length }
 
+    private fun httpGetPage(url: String, timeoutMs: Int = 12000): String {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        return try {
+            connection.connectTimeout = timeoutMs
+            connection.readTimeout = timeoutMs
+            connection.requestMethod = "GET"
+            connection.setRequestProperty("User-Agent", BROWSER_UA)
+            // 注意：不显式发送 Accept: text/html，Gitee 会返回内嵌发行版 JSON 的轻量页面
+            if (connection.url.protocol != "https") throw IllegalStateException("仅允许 HTTPS 更新源")
+            val code = connection.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            connection.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** 提取 marker 之后的平衡 JSON 对象（忽略字符串中的括号）。 */
+    private fun extractJsonAfter(text: String, marker: String): String? {
+        val idx = text.indexOf(marker)
+        if (idx < 0) return null
+        val start = idx + marker.length
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until text.length) {
+            val c = text[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return text.substring(start, i + 1)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseGiteeReleasePage(html: String, fallbackTag: String): Release? {
+        val json = extractJsonAfter(html, "\"release\":") ?: return null
+        val obj = JSONObject(json)
+        val rel = obj.optJSONObject("release") ?: return null
+        val tagObj = obj.optJSONObject("tag")
+        val tagName = tagObj?.optString("name").orEmpty().trim().ifBlank { fallbackTag }
+        val assets = mutableListOf<Asset>()
+        val files = rel.optJSONArray("attach_files") ?: JSONArray()
+        for (i in 0 until files.length()) {
+            val item = files.optJSONObject(i) ?: continue
+            if (item.optBoolean("censor_failed", false)) continue
+            val name = item.optString("name").trim()
+            var url = item.optString("cli_download_url").trim()
+            if (url.startsWith("/")) url = "https://gitee.com$url"
+            if (name.isNotBlank() && url.startsWith("https://", ignoreCase = true)) {
+                assets.add(Asset(name, url, item.optLong("size", 0L)))
+            }
+        }
+        if (tagName.isBlank()) return null
+        return Release(
+            tag = tagName,
+            name = rel.optString("title").trim().ifBlank { tagName },
+            body = rel.optString("description").take(8000),
+            draft = false,
+            prerelease = rel.optBoolean("is_prerelease", false),
+            assets = assets,
+            source = "gitee",
+        )
+    }
+
+    /** Gitee API 返回 403/限流时，从公开发布页与标签页内嵌 JSON 解析发行版。 */
+    private fun fetchGiteeHtml(): List<Release> {
+        val page = httpGetPage(GITEE_RELEASES)
+        val tags = Regex("/releases/tag/([^\"'#?<>\\s]+)").findAll(page)
+            .map { it.groupValues[1].trim('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(5)
+            .toList()
+        val out = mutableListOf<Release>()
+        for (tag in tags) {
+            try {
+                val detail = httpGetPage("$GITEE_RELEASES/tag/${Uri.encode(tag)}")
+                parseGiteeReleasePage(detail, tag)?.let { out.add(it) }
+            } catch (_: Exception) {
+            }
+        }
+        if (out.isEmpty()) throw IllegalStateException("Gitee 页面未解析到发行版")
+        return out
+    }
+
     private fun fetchSource(source: String): Pair<List<Release>, String?> {
         val (url, key) = when (source) {
             "gitee" -> GITEE_API to "gitee"
@@ -155,7 +263,15 @@ object AppUpdater {
         return try {
             parseReleases(fetchText(url), key) to null
         } catch (e: Exception) {
-            emptyList<Release>() to "$key：${e.message ?: "请求失败"}"
+            if (key == "gitee") {
+                try {
+                    fetchGiteeHtml() to null
+                } catch (e2: Exception) {
+                    emptyList<Release>() to "$key：${e2.message ?: e.message ?: "请求失败"}"
+                }
+            } else {
+                emptyList<Release>() to "$key：${e.message ?: "请求失败"}"
+            }
         }
     }
 
@@ -199,6 +315,7 @@ object AppUpdater {
         val candidates = releases.filter { !it.draft && !it.prerelease && isApkAsset(pickApkAsset(it) ?: return@filter false) }
             .filter { it.tag.isNotBlank() }
         val latest = candidates.maxWithOrNull(compareBy<Release> { parseVersion(it.tag).joinToString(".") { n -> "%05d".format(n) } }
+            .thenBy { if (it.source == "gitee") 1 else 0 }
             .thenBy { it.tag })
         if (latest == null) {
             return UpdateInfo(ok = true, current = current, available = false, errors = errors)
@@ -280,6 +397,12 @@ object AppUpdater {
             connection.readTimeout = 60000
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("User-Agent", UA)
+            connection.setRequestProperty(
+                "Accept",
+                if (asset.url.startsWith("https://api.github.com/") && asset.url.contains("/releases/assets/"))
+                    "application/octet-stream"
+                else "*/*",
+            )
             val code = connection.responseCode
             if (code !in 200..299) throw IllegalStateException("下载失败：HTTP $code")
             if (connection.url.protocol != "https") throw IllegalStateException("重定向到了非 HTTPS 地址")
