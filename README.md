@@ -1,12 +1,21 @@
-# 邮戳集邮册（StampAlbum）v3.2
+# 邮戳集邮册（StampAlbum）v3.2.1
 
-集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2 聚焦「营业日程可视化、旧库无损升级、景戳卡片化、应用内更新」四项体验升级，并彻底移除早期地图相关功能。
+集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.1 重点修复官网更新完成后的闪退/刷新异常，并增强「手机热点 → 电脑」局域网互传：打开即发现、首次配对一次、以后免配对码自动同步。
 
 - **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
 - **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
 - **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / ImageMeta / SyncLog；数据库 schema v4，旧 v3/v3.1 库启动时自动备份并无损升级
-- **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图），双端互通；营业日程、营业时间、景图戳卡名、图片自定义名称全部随同步传播
+- **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图 + 长期信任免配对码），双端互通；营业日程、营业时间、景图戳卡名、图片自定义名称全部随同步传播
 - **应用更新**：PC 与安卓内置更新模块，从 GitHub / Gitee Release 发现新版本、下载并校验 SHA-256，PC 自替换重启、安卓调起系统安装
+
+## v3.2.1 亮点（详见 [docs/release-notes-v3.2.1.md](docs/release-notes-v3.2.1.md) 与 [docs/v3.2.1-test-report.md](docs/v3.2.1-test-report.md)）
+
+| 方向 | 落地 |
+| --- | --- |
+| 官网更新后闪退修复 | 定位 `FlowLayout` 清理时把 `QWidget` 当 `QLayoutItem` 调用 `.widget()` 的异常；统一 `clear_layout()` + `safe_connect()`，更新状态锁内深拷贝快照，收尾刷新延后到事件循环；打包版全局异常/线程异常/Qt Critical 与 `faulthandler` 日志 |
+| 局域网互传 · 互传式体验 | PC 打开即自动监听（`lan_auto_start`）；安卓进入同步页自动发现：已信任设备/上次 IP → UDP/定向广播 → /24 并发扫描 + 热点网段兜底；首次 6 位配对码后保存信任密钥，后续免 IP、免配对码、免点击自动同步并补齐戳图；双端可清除信任 |
+| 打包版验证 | 隔离真实工作库副本，打包版自动执行 34 个省级全量官网更新任务（54,669 条返回、0 失败），任务完成后进程存活、局域网 API 正常、无 ERROR/traceback |
+| 测试与构建 | PC pytest 54 项通过（含 4 项闪退回归）；安卓 JVM 单测 11 项通过，debug/release APK 构建成功；Redmi K90 真机覆盖安装 v3.2.1 保留原数据（123 已集 / 185 戳图 / 32 成就） |
 
 ## v3.2 亮点（详见 [docs/v3.2-changelog.md](docs/v3.2-changelog.md) 与 [docs/release-notes-v3.2.0.md](docs/release-notes-v3.2.0.md)）
 
@@ -64,7 +73,7 @@
 打包 exe（已内置 `china_regions.json`）：
 
     python pc/build.py
-    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.0-PC.exe
+    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.1-PC.exe
     # 数据库 Post.db 放在 exe 同目录（或同目录 data/ 下）
 
 ## 快速开始（安卓）
@@ -95,23 +104,27 @@
 ## 数据同步（同一页面）
 
 - **同步包**：导出（可选压缩图片、可选仅导出自某时间之后的增量）→ 通过任意方式传到另一设备 → 导入页「预览」查看新增/更新/删除数量 → 「应用」。导入前自动备份；包内每个文件校验 SHA-256。营业日程、营业时间、景图戳卡名、图片自定义名称均随包同步；旧版同步包缺少这些字段时保留本地值。
-- **局域网直传**（同一 Wi-Fi）：
-  1. PC 端「数据同步 → 局域网直传」启动服务，显示地址、6 位配对码与二维码；
-  2. 安卓端同一页面点「自动发现」或手动输入电脑 IP，输入配对码；
-  3. 点「一键同步」：拉取 PC 较新数据与缺失戳图，并推送手机较新数据，完成后显示报告；仅改图片名称也会通过 `X-Image-Name` 同步。
+- **局域网直传**（手机个人热点 → 电脑，或同一 Wi-Fi）：
+  1. PC 端打开程序即自动监听 8765（设置 `lan_auto_start=true`，默认开启）；同步页显示地址、6 位配对码与二维码；
+  2. 手机开「个人热点」让电脑连接（或两者连同一 Wi-Fi），安卓端打开「数据同步 → 局域网直传」会自动发现电脑；
+  3. **首次**输入电脑端 6 位配对码并点「一键同步」；PC 在数据库保存设备信任（仅存密钥哈希），手机保存信任密钥；
+  4. **以后**再次进入同步页，发现已信任电脑会自动同步并补齐戳图，无需输入 IP、配对码或点按钮；界面同时保留「自动发现 / 一键同步 / 手动 IP」入口。PC「清除信任设备」与手机「清除本机信任」可随时撤销。
+  5. 注意：应用无法自动打开手机个人热点，需先在系统里打开热点开关；自动发现失败（如 AP 隔离）时可手动填写电脑 IP（端口 8765）。仅改图片名称也会通过 `X-Image-Name` 同步。
 
 协议细节见 [docs/lan-sync.md](docs/lan-sync.md)，同步包格式见 [docs/sync-format.md](docs/sync-format.md)。防火墙首次提示请允许专用网络；公共 Wi-Fi 若开启 AP 隔离，请改用手动 IP 或同步包。
 
 ## 应用程序内更新
 
 - 入口：PC「设置 → 应用更新」，安卓「设置 → 应用更新」；更新源可选自动（Gitee + GitHub）、仅 Gitee、仅 GitHub；支持打开设置/启动时自动检查。
-- Release 资产命名：`StampAlbum-3.2.0-PC.exe`、`StampAlbum-3.2.0-Android.apk`、`SHA256SUMS.txt`。
+- Release 资产命名：`StampAlbum-3.2.1-PC.exe`、`StampAlbum-3.2.1-Android.apk`、`StampAlbum-3.2.1-Android-debug.apk`、`SHA256SUMS.txt`。
 - 安全：只接受 HTTPS 资产链接；下载先写 `.part`，APK 检查 ZIP 文件头；Release 附带校验文件时强制比对 SHA-256，不匹配立即删除；PC 安装脚本做 PID 等待与重试并记录 `apply_update.log`；安卓通过 FileProvider 授权安装。
 - 发布：`scripts/publish_release.ps1` 可把 `dist/` 资产发布到 Gitee 与 GitHub Release。
 
 ## 目录文档
 
 - [docs/design-research.md](docs/design-research.md) — 界面、同步与并发调研
+- [docs/v3.2.1-test-report.md](docs/v3.2.1-test-report.md) — v3.2.1 测试总结
+- [docs/release-notes-v3.2.1.md](docs/release-notes-v3.2.1.md) — v3.2.1 Release 说明
 - [docs/v3.2-changelog.md](docs/v3.2-changelog.md) — 3.2.0 更新日志
 - [docs/release-notes-v3.2.0.md](docs/release-notes-v3.2.0.md) — v3.2.0 Release 说明
 - [docs/feature-parity.md](docs/feature-parity.md) — PC 与安卓功能对照

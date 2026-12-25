@@ -206,7 +206,7 @@ class DashboardPage(QWidget):
         self.layout_main.addLayout(bottom_row)
         self.layout_main.addStretch(1)
 
-        self.ctx.data_changed.connect(self.refresh)
+        widgets.safe_connect(self.ctx.data_changed, self.refresh, "工作台")
 
     def _pal(self, key: str) -> str:
         from . import theme
@@ -250,10 +250,7 @@ class DashboardPage(QWidget):
         self.schedule_bar.set_value(schedule_info["with_days"] / schedule_info["total"] if schedule_info["total"] else 0)
 
         # 省份进度前 6
-        while self.province_rows_layout.count():
-            item = self.province_rows_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        widgets.clear_layout(self.province_rows_layout)
         provinces = stats["provinces"][:6]
         if not provinces:
             self.province_rows_layout.addWidget(CaptionLabel("暂无省份数据，请先通过「官网数据更新」导入网点。"))
@@ -277,11 +274,8 @@ class DashboardPage(QWidget):
             row.addWidget(rate)
             self.province_rows_layout.addWidget(row_widget)
 
-        # 成就
-        while self.ach_flow.count():
-            item = self.ach_flow.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        # 成就（FlowLayout.takeAt 直接返回 QWidget，统一用安全清理函数）
+        widgets.clear_layout(self.ach_flow)
         summary = stats.get("achievement_summary") or {}
         achievements = stats["achievements"]
         unlocked_count = sum(1 for a in achievements if a["unlocked"])
@@ -320,10 +314,7 @@ class DashboardPage(QWidget):
             self.ach_flow.addWidget(badge)
 
         # 最近动态
-        while self.activity_layout.count():
-            item = self.activity_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        widgets.clear_layout(self.activity_layout)
         logs = stats["logs"]
         if not logs:
             self.activity_layout.addWidget(CaptionLabel("还没有动态，去更新官网数据或同步一次吧。"))

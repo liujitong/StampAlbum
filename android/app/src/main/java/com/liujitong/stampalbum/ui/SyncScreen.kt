@@ -30,6 +30,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -298,8 +299,9 @@ private fun PackagePane(sync: SyncManager, context: Context, onChanged: () -> Un
 @Composable
 private fun LanPane(repo: Repository, onChanged: () -> Unit) {
     val context = LocalContext.current
+    val appContext = context.applicationContext
     val scope = rememberCoroutineScope()
-    val prefs = remember { context.getSharedPreferences("stampalbum", Context.MODE_PRIVATE) }
+    val prefs = remember { appContext.getSharedPreferences("stampalbum", Context.MODE_PRIVATE) }
     var ip by remember { mutableStateOf(prefs.getString("lan_ip", "") ?: "") }
     var pin by remember { mutableStateOf("") }
     var peers by remember { mutableStateOf<List<LanPeer>>(emptyList()) }
@@ -308,38 +310,39 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
     var error by remember { mutableStateOf("") }
     var report by remember { mutableStateOf<LanSyncReport?>(null) }
 
-    fun discover() {
-        if (busy) return
-        busy = true; error = ""
-        scope.launch {
-            val found = withContext(Dispatchers.IO) { LanClient.discover() }
-            peers = found
-            busy = false
-            if (found.isNotEmpty() && ip.isBlank()) ip = found.first().ip
-            if (found.isEmpty()) error = "未自动发现电脑：请确认同一 Wi-Fi，并手动输入电脑端“局域网直传”页显示的 IP（默认端口 8765）"
+    fun trustedNames(): List<String> = LanClient.trustedRecords(appContext).map {
+        it.optString("name").ifBlank { it.optString("host") }.ifBlank { "已信任电脑" }
+    }
+    var trusted by remember { mutableStateOf(trustedNames()) }
+
+    fun splitHostPort(raw: String): Pair<String, Int> {
+        val clean = raw.trim().removePrefix("http://").substringBefore("/")
+        if (clean.count { it == ':' } == 1) {
+            return clean.substringBefore(":") to (clean.substringAfter(":").toIntOrNull() ?: 8765)
         }
+        return clean to 8765
     }
 
-    fun syncNow() {
-        var host = ip.trim().removePrefix("http://").substringBefore("/")
-        var port = 8765
-        if (host.contains(":") && host.count { it == ':' } == 1) {
-            port = host.substringAfter(":").toIntOrNull() ?: 8765
-            host = host.substringBefore(":")
+    fun runSync(hostInput: String, portInput: Int, pinInput: String) {
+        if (hostInput.isBlank()) { error = "请输入电脑 IP 或先自动发现"; return }
+        if (pinInput.isNotBlank() && pinInput.length != 6) {
+            error = "配对码应为 6 位数字（已信任电脑可留空）"; return
         }
-        if (host.isBlank()) { error = "请输入电脑 IP"; return }
-        if (pin.length != 6) { error = "请输入电脑上显示的 6 位配对码"; return }
         busy = true; error = ""; report = null; stage = "正在连接电脑…"
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    LanClient.syncAll(context.applicationContext, repo, host, port, pin) { s ->
+                    LanClient.syncAll(appContext, repo, hostInput, portInput, pinInput) { s ->
                         scope.launch(Dispatchers.Main) { stage = s }
                     }
                 }
                 report = result
                 stage = result.message
-                prefs.edit().putString("lan_ip", host).apply()
+                prefs.edit().putString(
+                    "lan_ip", if (portInput == 8765) hostInput else "$hostInput:$portInput",
+                ).apply()
+                pin = ""
+                trusted = trustedNames()
                 onChanged()
             } catch (e: Exception) {
                 error = e.message ?: "同步失败"
@@ -350,26 +353,81 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
         }
     }
 
+    fun discoverAndMaybeSync(autoSync: Boolean) {
+        if (busy) return
+        busy = true; error = ""; stage = "正在自动发现电脑…"
+        scope.launch {
+            val found = withContext(Dispatchers.IO) { LanClient.discover(appContext) }
+            peers = found
+            if (found.isEmpty()) {
+                busy = false; stage = "未发现电脑"
+                error = "未发现电脑：请确认电脑端已打开「邮戳集邮册」，且手机热点已共享给电脑或两者连接同一 Wi-Fi"
+                return@launch
+            }
+            val trustedIds = LanClient.trustedIds(appContext)
+            val savedHost = splitHostPort(ip).first
+            val preferred = found.firstOrNull { it.deviceId.isNotBlank() && it.deviceId in trustedIds }
+                ?: found.firstOrNull { savedHost.isNotBlank() && it.ip == savedHost }
+                ?: found.first()
+            ip = if (preferred.port == 8765) preferred.ip else "${preferred.ip}:${preferred.port}"
+            val trustedPeer = preferred.deviceId.isNotBlank() && preferred.deviceId in trustedIds
+            val readyPin = if (pin.isNotBlank() && pin.length == 6) pin else ""
+            busy = false
+            if (autoSync && (trustedPeer || readyPin.isNotBlank())) {
+                stage = if (trustedPeer) "已发现受信任电脑 ${preferred.name}，自动同步中…"
+                else "已发现 ${preferred.name}，使用配对码同步中…"
+                runSync(preferred.ip, preferred.port, if (trustedPeer) "" else readyPin)
+            } else {
+                stage = if (trustedPeer) "已发现受信任电脑 ${preferred.name}，点击「一键同步」即可免配对码传输"
+                else "已发现 ${preferred.name}，首次连接请输入电脑端 6 位配对码"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        // 进入局域网页即自动发现；若发现已信任电脑则直接自动同步，无需输入 IP 或配对码
+        discoverAndMaybeSync(autoSync = true)
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("局域网直传 v2", fontWeight = FontWeight.SemiBold)
-                Text("电脑打开「数据同步 → 局域网直传」并启动服务，手机与电脑连接同一 Wi-Fi 后输入 6 位配对码，一键智能双向合并（含戳图）。",
+                Text("局域网直传 · 互传模式", fontWeight = FontWeight.SemiBold)
+                Text("手机开热点给电脑，或连接同一 Wi-Fi；电脑端打开程序即自动开启服务。进入本页自动发现电脑，已信任设备直接同步并补齐戳图；首次仅需输入一次 6 位配对码，之后免配对码。",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedTextField(ip, { ip = it }, label = { Text("电脑 IP（可带端口，如 192.168.1.20:8765）") },
+                if (trusted.isNotEmpty()) {
+                    Text("已信任：${trusted.joinToString("、")} · 打开本页自动同步",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                } else {
+                    Text("尚未建立信任：首次连接需输入电脑端显示的 6 位配对码",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                OutlinedTextField(ip, { ip = it }, label = { Text("电脑 IP（自动发现失败时可手填，如 192.168.43.20:8765）") },
                     singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(pin, { pin = it.filter { ch -> ch.isDigit() }.take(6) },
-                    label = { Text("配对码（电脑上显示）") }, singleLine = true,
+                    label = { Text("配对码（首次填写；已信任可留空）") }, singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { discover() }, enabled = !busy) {
-                        if (busy && stage == "未连接") CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
+                    OutlinedButton(onClick = { discoverAndMaybeSync(true) }, enabled = !busy) {
+                        if (busy) CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
                         else Text("自动发现")
                     }
-                    Button(onClick = { syncNow() }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    Button(onClick = {
+                        val (host, port) = splitHostPort(ip)
+                        runSync(host, port, pin.trim())
+                    }, enabled = !busy, modifier = Modifier.weight(1f)) {
                         if (busy) CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
                         else Text("一键同步")
+                    }
+                }
+                if (trusted.isNotEmpty()) {
+                    TextButton(onClick = {
+                        LanClient.clearAllTrust(appContext)
+                        trusted = trustedNames()
+                        stage = "已清除本机信任记录，下次需重新配对"
+                    }, enabled = !busy) {
+                        Text("清除本机信任")
                     }
                 }
                 if (stage.isNotBlank() && stage != "未连接") {
@@ -383,7 +441,10 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("发现附近的电脑", fontWeight = FontWeight.SemiBold)
                     peers.forEach { peer ->
-                        Row(Modifier.fillMaxWidth().clickable { ip = "${peer.ip}:${peer.port}" }
+                        Row(Modifier.fillMaxWidth().clickable {
+                            ip = "${peer.ip}:${peer.port}"
+                            stage = "已选择 ${peer.name}"
+                        }
                             .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(peer.name, fontWeight = FontWeight.Medium)
@@ -408,10 +469,10 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("安全与合并规则", fontWeight = FontWeight.SemiBold)
-                Text("· 6 位随机配对码；连续 5 次错误锁定来源 60 秒；令牌 12 小时有效且可被电脑端轮换作废。", fontSize = 12.sp)
+                Text("· 首次 6 位配对码配对，之后使用电脑端保存哈希的信任密钥免码连接；连续 5 次输错锁定来源 60 秒。", fontSize = 12.sp)
+                Text("· 可在电脑端「清除信任设备」或本页「清除本机信任」随时撤销自动连接权限。", fontSize = 12.sp)
                 Text("· 写操作使用 HMAC-SHA256 签名；戳图传输双向校验 SHA-256。", fontSize = 12.sp)
                 Text("· 合并：修改时间新者胜；同毫秒按设备 ID 字典序确定性裁决；删除以墓碑传播。", fontSize = 12.sp)
-                Text("· 手机端不开放服务端口，仅作为客户端连接电脑，攻击面更小。", fontSize = 12.sp)
             }
         }
     }

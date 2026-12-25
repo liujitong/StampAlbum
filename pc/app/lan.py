@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 from . import repo
 from .config import APP_VERSION
 from . import schedule
-from .db import connect, device_id, device_name, get_meta, utc_now
+from .db import connect, device_id, device_name, get_meta, set_meta, utc_now
 
 PROTOCOL_VERSION = 2
 DEFAULT_PORT = 8765
@@ -40,7 +40,9 @@ MAX_IMAGE_BODY = 60 * 1024 * 1024
 MAX_HANDSHAKE_BODY = 8192
 PIN_MAX_FAILURES = 5
 PIN_LOCK_SECONDS = 60.0
-FEATURES = ["snapshot-gzip", "etag", "images", "smart-merge", "hmac"]
+FEATURES = ["snapshot-gzip", "etag", "images", "smart-merge", "hmac", "trusted-auto"]
+TRUST_META_KEY = "lan_trusted_devices"
+TRUST_MAX_DEVICES = 16
 
 
 def new_pin() -> str:
@@ -431,6 +433,7 @@ class LanServer:
         self.pin = new_pin()
         self._lock = threading.Lock()
         self._tokens: dict[str, dict] = {}
+        self._trusted: dict[str, dict] = {}
         self._failures: dict[str, list[float]] = {}
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -439,6 +442,7 @@ class LanServer:
         self._stop = threading.Event()
         self._discovery_enabled = discovery
         self._active_port: Optional[int] = None
+        self._load_trusted()
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> int:
@@ -487,13 +491,75 @@ class LanServer:
             except Exception:
                 pass
 
+    # ------------------------------------------------------------ 长期信任
+    def _load_trusted(self) -> None:
+        try:
+            conn = connect(self.db_path)
+            try:
+                raw = get_meta(conn, TRUST_META_KEY) or ""
+            finally:
+                conn.close()
+            items = json.loads(raw) if raw else []
+            if isinstance(items, list):
+                loaded = {}
+                for item in items[:TRUST_MAX_DEVICES]:
+                    if not isinstance(item, dict):
+                        continue
+                    did = str(item.get("device_id") or "").strip()[:80]
+                    secret_hash = str(item.get("secret_hash") or "").strip().lower()
+                    if did and len(secret_hash) == 64:
+                        loaded[did] = {
+                            "device_id": did, "name": str(item.get("name") or "")[:80],
+                            "secret_hash": secret_hash, "last_ip": str(item.get("last_ip") or "")[:80],
+                            "created": float(item.get("created") or time.time()),
+                            "last_seen": float(item.get("last_seen") or time.time()),
+                        }
+                with self._lock:
+                    self._trusted = loaded
+        except Exception:  # noqa: BLE001
+            with self._lock:
+                self._trusted = {}
+
+    def _persist_trusted(self) -> None:
+        with self._lock:
+            items = sorted(self._trusted.values(), key=lambda v: v.get("last_seen", 0), reverse=True)
+        try:
+            conn = connect(self.db_path)
+            try:
+                set_meta(conn, TRUST_META_KEY, json.dumps(items, ensure_ascii=False, separators=(",", ":")))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def trusted_count(self) -> int:
+        with self._lock:
+            return len(self._trusted)
+
+    def clear_trusted(self) -> None:
+        with self._lock:
+            self._trusted.clear()
+        self._persist_trusted()
+        self._emit("已清除全部信任设备，下次连接需重新输入配对码")
+
+    def forget_trusted(self, device_id_value: str) -> bool:
+        did = str(device_id_value or "").strip()
+        with self._lock:
+            removed = self._trusted.pop(did, None) is not None
+        if removed:
+            self._persist_trusted()
+            self._emit("已解除一台信任设备，下次连接需重新输入配对码")
+        return removed
+
     # ------------------------------------------------------------ 配对与令牌
     def rotate_pin(self) -> str:
         with self._lock:
             self.pin = new_pin()
             self._tokens.clear()
             self._failures.clear()
-        self._emit("已轮换配对码，旧令牌全部失效")
+        self._emit("已轮换配对码，临时令牌全部失效（已信任设备仍可自动连接）")
         return self.pin
 
     def _locked(self, ip: str) -> int:
@@ -505,33 +571,83 @@ class LanServer:
                 return int(PIN_LOCK_SECONDS - (now - recent[0])) + 1
         return 0
 
-    def handshake(self, pin: str, device: str, name: str, ip: str) -> tuple[int, dict]:
-        retry = self._locked(ip)
-        if retry > 0:
-            return 429, {"ok": False, "error": "尝试次数过多，请稍后再试", "retry_after": retry}
-        ok = hmac.compare_digest(str(pin or ""), self.pin)
-        if not ok:
-            with self._lock:
-                self._failures.setdefault(ip, []).append(time.time())
-            self._emit(f"配对失败：{ip} ({name or device or '未知设备'})")
-            return 401, {"ok": False, "error": "配对码错误"}
+    def _issue_token(self, device: str, name: str, ip: str) -> tuple[str, int]:
         token = secrets.token_urlsafe(24)
-        expires = time.time() + TOKEN_TTL_SECONDS
+        now = time.time()
+        expires = now + TOKEN_TTL_SECONDS
         with self._lock:
             self._failures.pop(ip, None)
-            now = time.time()
             self._tokens = {t: v for t, v in self._tokens.items() if v["expires"] > now}
             if len(self._tokens) >= 32:
                 oldest = min(self._tokens, key=lambda t: self._tokens[t]["issued"])
                 self._tokens.pop(oldest, None)
-            self._tokens[token] = {"issued": now, "expires": expires, "device": device[:80],
-                                   "name": name[:80], "ip": ip}
-        self._emit(f"新设备配对成功：{name or device or ip}")
-        return 200, {
-            "ok": True, "token": token, "expires_in": TOKEN_TTL_SECONDS,
+            self._tokens[token] = {"issued": now, "expires": expires, "device_id": device,
+                                   "device": device[:80], "name": name[:80], "ip": ip,
+                                   "trusted": device in self._trusted}
+        return token, TOKEN_TTL_SECONDS
+
+    def handshake(self, pin: str, device: str, name: str, ip: str,
+                  trust_secret: str = "") -> tuple[int, dict]:
+        """PIN 首次配对，或信任密钥免配对码恢复连接；成功返回 12 小时临时令牌。"""
+        device = str(device or "").strip()[:80]
+        name = str(name or "").strip()[:80]
+        trust_secret = str(trust_secret or "")
+        trusted_entry = None
+        if trust_secret:
+            with self._lock:
+                entry = self._trusted.get(device)
+                expected = entry.get("secret_hash", "") if entry else ""
+                trusted_entry = dict(entry) if entry else None
+            actual = hashlib.sha256(trust_secret.encode("utf-8")).hexdigest()
+            if not trusted_entry or not expected or not hmac.compare_digest(expected, actual):
+                return 401, {"ok": False, "trust_failed": True,
+                             "error": "信任已失效，请重新输入电脑端 6 位配对码"}
+        else:
+            retry = self._locked(ip)
+            if retry > 0:
+                return 429, {"ok": False, "error": "尝试次数过多，请稍后再试", "retry_after": retry}
+            ok = hmac.compare_digest(str(pin or ""), self.pin)
+            if not ok:
+                with self._lock:
+                    self._failures.setdefault(ip, []).append(time.time())
+                self._emit(f"配对失败：{ip} ({name or device or '未知设备'})")
+                return 401, {"ok": False, "error": "配对码错误"}
+
+        token, expires_in = self._issue_token(device, name, ip)
+        device_secret = ""
+        now = time.time()
+        if device:
+            if trusted_entry is None:
+                device_secret = secrets.token_urlsafe(32)
+                with self._lock:
+                    if len(self._trusted) >= TRUST_MAX_DEVICES:
+                        oldest = min(self._trusted, key=lambda k: self._trusted[k].get("last_seen", 0))
+                        self._trusted.pop(oldest, None)
+                    self._trusted[device] = {
+                        "device_id": device, "name": name, "last_ip": ip,
+                        "secret_hash": hashlib.sha256(device_secret.encode("utf-8")).hexdigest(),
+                        "created": now, "last_seen": now,
+                    }
+                self._persist_trusted()
+                self._emit(f"新设备配对成功并设为信任设备：{name or device or ip}")
+            else:
+                with self._lock:
+                    entry = self._trusted.get(device)
+                    if entry is not None:
+                        entry["name"] = name or entry.get("name", "")
+                        entry["last_ip"] = ip
+                        entry["last_seen"] = now
+                self._persist_trusted()
+                self._emit(f"信任设备自动连接：{name or device or ip}")
+        reply = {
+            "ok": True, "token": token, "expires_in": expires_in,
             "protocol": PROTOCOL_VERSION, "features": FEATURES,
+            "trusted": bool(device_secret or trusted_entry is not None),
             "server": self.info(),
         }
+        if device_secret:
+            reply["device_secret"] = device_secret
+        return 200, reply
 
     def check_token(self, token: str) -> bool:
         if not token:
@@ -554,11 +670,28 @@ class LanServer:
     def paired_devices(self) -> list[dict]:
         now = time.time()
         with self._lock:
-            return [
-                {"name": v.get("name") or v.get("device") or "设备", "ip": v.get("ip", ""),
-                 "expires_in": int(max(0, v["expires"] - now))}
-                for v in self._tokens.values() if v["expires"] > now
-            ]
+            tokens = [dict(v) for v in self._tokens.values() if v["expires"] > now]
+            trusted = {k: dict(v) for k, v in self._trusted.items()}
+        devices: list[dict] = []
+        seen_trusted: set[str] = set()
+        for token_entry in tokens:
+            did = str(token_entry.get("device_id") or "")
+            is_trusted = did in trusted
+            if is_trusted:
+                seen_trusted.add(did)
+            devices.append({
+                "name": token_entry.get("name") or token_entry.get("device") or "设备",
+                "ip": token_entry.get("ip", ""), "expires_in": int(max(0, token_entry["expires"] - now)),
+                "trusted": is_trusted, "device_id": did,
+            })
+        for did, entry in trusted.items():
+            if did in seen_trusted:
+                continue
+            devices.append({
+                "name": entry.get("name") or did, "ip": entry.get("last_ip", ""),
+                "expires_in": None, "trusted": True, "device_id": did,
+            })
+        return devices
 
     # ------------------------------------------------------------ 数据
     def info(self) -> dict:
@@ -759,6 +892,7 @@ def _make_handler(server_obj: LanServer):
                     status, reply = server_obj.handshake(
                         str(payload.get("pin") or ""), str(payload.get("device_id") or ""),
                         str(payload.get("device_name") or ""), self._client_ip(),
+                        trust_secret=str(payload.get("trust_secret") or ""),
                     )
                     extra = {}
                     if status == 429:

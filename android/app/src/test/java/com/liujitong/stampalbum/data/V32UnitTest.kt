@@ -85,4 +85,15 @@ class V32UnitTest {
         assertFalse(AppUpdater.safeFileName("../evil name?.apk").contains(" "))
         assertEquals("StampAlbum-Android.apk", AppUpdater.safeFileName("///"))
     }
+
+    @Test fun lanHotspotDiscoveryCoversLocalSubnetsOnly() {
+        assertEquals("192.168.43", LanClient.scanPrefixFor("192.168.43.1"))
+        assertEquals("10.181.12", LanClient.scanPrefixFor("10.181.12.32:8765"))
+        assertNull(LanClient.scanPrefixFor("127.0.0.1"))
+        assertNull(LanClient.scanPrefixFor("not-an-ip"))
+        assertEquals(
+            listOf("192.168.43", "10.181.12"),
+            LanClient.subnetPrefixes(listOf("192.168.43.1", "10.181.12.32", "127.0.0.1", "192.168.43.99")),
+        )
+    }
 }

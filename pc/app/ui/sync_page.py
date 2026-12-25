@@ -111,7 +111,7 @@ class SyncPage(QWidget):
         self._lan_timer.setInterval(1500)
         self._lan_timer.timeout.connect(self._refresh_lan_status)
         self._lan_timer.start()
-        self.ctx.data_changed.connect(self.refresh)
+        widgets.safe_connect(self.ctx.data_changed, self.refresh, "数据同步")
         QTimer.singleShot(0, self.refresh)
 
     # ============================================================ 设备卡
@@ -390,9 +390,14 @@ class SyncPage(QWidget):
         self.qr_btn = PushButton(FluentIcon.QRCODE, "扫码配对")
         self.qr_btn.clicked.connect(self._show_qr)
         pin_row.addWidget(self.qr_btn)
+        self.forget_trust_btn = PushButton("清除信任设备")
+        self.forget_trust_btn.clicked.connect(self._clear_trusted)
+        pin_row.addWidget(self.forget_trust_btn)
         pin_row.addStretch(1)
         server_card.body.addLayout(pin_row)
-        self.lan_hint = CaptionLabel("安全提示：配对码连续输错 5 次将锁定该设备 60 秒；令牌 12 小时有效，轮换配对码会立即使所有旧令牌失效。")
+        self.lan_hint = CaptionLabel(
+            "安全提示：首次连接输入 6 位配对码后，本机会记住该手机（信任密钥仅存哈希），之后手机开热点/同一 Wi-Fi 可免配对码自动同步；"
+            "配对码连续输错 5 次锁定 60 秒；可随时清除信任设备。")
         self.lan_hint.setWordWrap(True)
         server_card.body.addWidget(self.lan_hint)
         layout.addWidget(server_card)
@@ -424,6 +429,8 @@ class SyncPage(QWidget):
         self.rotate_pin_btn.setEnabled(running)
         self.qr_btn.setEnabled(running)
         self.copy_addr_btn.setEnabled(running)
+        server = self.ctx.lan_server
+        self.forget_trust_btn.setEnabled(bool(running and server and server.trusted_count))
 
     def _toggle_lan(self, checked: bool) -> None:
         if checked:
@@ -446,7 +453,17 @@ class SyncPage(QWidget):
         if self.ctx.lan_server:
             self.ctx.lan_server.rotate_pin()
             self._refresh_lan_status()
-            widgets.toast(self, "success", "已轮换配对码", "已配对的设备需要重新输入新配对码")
+            widgets.toast(self, "success", "已轮换配对码", "临时令牌已失效；已信任设备仍可自动连接")
+
+    def _clear_trusted(self) -> None:
+        if not self.ctx.lan_server:
+            return
+        if not widgets.confirm(self, "清除信任设备", "清除后，所有手机下次连接都需要重新输入电脑端 6 位配对码。确定清除吗？",
+                               "清除信任", "取消"):
+            return
+        self.ctx.lan_server.clear_trusted()
+        self._refresh_lan_status()
+        widgets.toast(self, "success", "已清除信任设备", "后续连接需要重新输入配对码")
 
     def _qr_payload(self) -> str:
         host = self.addr_combo.currentText().strip()
@@ -506,9 +523,18 @@ class SyncPage(QWidget):
                 item.widget().deleteLater()
         devices = server.paired_devices() if running else []
         self.devices_empty.setVisible(not devices)
+        self.forget_trust_btn.setEnabled(bool(running and server and server.trusted_count))
         for device in devices:
-            minutes = device["expires_in"] // 60
-            row = QLabel(f"📱 {device['name']} · {device['ip']} · 令牌剩余 {minutes} 分钟")
+            if device.get("trusted"):
+                tail = "长期信任 · 免配对码自动连接"
+                if device.get("expires_in") is not None:
+                    tail += f" · 本次令牌剩余 {int(device['expires_in']) // 60} 分钟"
+                row_text = f"📱 {device['name']} · {device.get('ip', '')} · {tail}"
+            else:
+                minutes = int(device.get("expires_in") or 0) // 60
+                row_text = f"📱 {device['name']} · {device.get('ip', '')} · 令牌剩余 {minutes} 分钟"
+            row = QLabel(row_text)
+            row.setWordWrap(True)
             self.devices_layout.addWidget(row)
 
         # 传输动态

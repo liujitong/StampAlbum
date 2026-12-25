@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import threading
 import time
 import uuid
@@ -400,7 +402,7 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
     """
     stop_event = stop_event or threading.Event()
     started = time.time()
-    state = initial_state or {}
+    state = copy.deepcopy(initial_state) if initial_state else {}
     state.update({
         "id": state.get("id") or uuid.uuid4().hex[:12],
         "status": "running",
@@ -421,6 +423,21 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
     state_lock = threading.Lock()
     db_lock = threading.Lock()
     limiter = RateLimiter(min_interval)
+    log = logging.getLogger(__name__)
+
+    def snapshot_state() -> dict:
+        """在状态锁内复制一份完整快照，UI/持久化永远不会看到正在变化的 dict。"""
+        with state_lock:
+            return copy.deepcopy(state)
+
+    def emit_change() -> None:
+        if not on_change:
+            return
+        snap = snapshot_state()
+        try:
+            on_change(snap)
+        except Exception:  # noqa: BLE001
+            log.exception("更新状态回调失败")
 
     def log_line(message: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {message}"
@@ -428,23 +445,20 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
             state["logs"].append(line)
             if len(state["logs"]) > 400:
                 state["logs"] = state["logs"][-400:]
-        if on_change:
-            try:
-                on_change(state)
-            except Exception:
-                pass
+        emit_change()
 
     def persist_state() -> None:
         if not persist:
             return
+        snap = snapshot_state()
         try:
             conn = connect(db_path)
             try:
-                _persist_state(conn, state)
+                _persist_state(conn, snap)
             finally:
                 conn.close()
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            log.exception("官网更新状态持久化失败")
 
     log_line(f"更新任务开始：{len(jobs)} 个区域 · {state['mode_name']} · 并发 {concurrency}"
              + (" · 试运行" if dry_run else ""))
@@ -457,11 +471,7 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
         label = " ".join(part for part in [province, city, county] if part)
         with state_lock:
             state["current"] = label
-        if on_change:
-            try:
-                on_change(state)
-            except Exception:
-                pass
+        emit_change()
         log_line(f"[{index}/{len(jobs)}] 开始：{label}")
         if stop_event.is_set():
             return {"province": province, "city": city, "county": county, "label": label,
@@ -525,48 +535,47 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
                         state["errors"].append(f"{entry['label']}：{entry['error']}")
                     state["current"] = entry["label"]
                 persist_state()
-                if on_change:
-                    try:
-                        on_change(state)
-                    except Exception:
-                        pass
-        if stop_event.is_set():
-            state["status"] = "stopped"
-        else:
-            state["status"] = "failed" if state["failed"] and state["failed"] == len(jobs) else "done"
+                emit_change()
+        with state_lock:
+            if stop_event.is_set():
+                state["status"] = "stopped"
+            else:
+                state["status"] = "failed" if state["failed"] and state["failed"] == len(jobs) else "done"
     except Exception as exc:  # noqa: BLE001
-        state["status"] = "failed"
-        state["errors"].append(str(exc))
+        with state_lock:
+            state["status"] = "failed"
+            state["errors"].append(str(exc))
         log_line(f"任务异常：{exc}")
     finally:
-        state["finished_at"] = utc_now()
-        state["elapsed"] = round(time.time() - started, 1)
-        log_line(f"任务结束：{state['status']} · 新增 {state['added']} · 更新 {state['updated']} · "
-                 f"疑似撤销 {state['missing']} · 失败 {state['failed']} · 用时 {state['elapsed']}s")
-        persist_state()
+        with state_lock:
+            state["finished_at"] = utc_now()
+            state["elapsed"] = round(time.time() - started, 1)
+            end_line = (f"{time.strftime('%H:%M:%S')} 任务结束：{state['status']} · 新增 {state['added']} · "
+                        f"更新 {state['updated']} · 疑似撤销 {state['missing']} · 失败 {state['failed']} · "
+                        f"用时 {state['elapsed']}s")
+            state["logs"].append(end_line)
+            if len(state["logs"]) > 400:
+                state["logs"] = state["logs"][-400:]
+        final_snap = snapshot_state()
         if persist:
             try:
                 conn = connect(db_path)
                 try:
+                    _persist_state(conn, final_snap)
                     _append_history(conn, {
-                        "id": state["id"], "at": state["started_at"], "mode": state["mode"],
-                        "mode_name": state["mode_name"], "dry_run": state["dry_run"],
-                        "status": state["status"], "jobs": state["total_jobs"],
-                        "fetched": state["fetched"], "added": state["added"],
-                        "updated": state["updated"], "missing": state["missing"],
-                        "failed": state["failed"], "elapsed": state.get("elapsed", 0),
+                        "id": final_snap["id"], "at": final_snap["started_at"], "mode": final_snap["mode"],
+                        "mode_name": final_snap["mode_name"], "dry_run": final_snap["dry_run"],
+                        "status": final_snap["status"], "jobs": final_snap["total_jobs"],
+                        "fetched": final_snap["fetched"], "added": final_snap["added"],
+                        "updated": final_snap["updated"], "missing": final_snap["missing"],
+                        "failed": final_snap["failed"], "elapsed": final_snap.get("elapsed", 0),
                     })
-                    _persist_state(conn, state)
                 finally:
                     conn.close()
-            except Exception:
-                pass
-        if on_change:
-            try:
-                on_change(state)
-            except Exception:
-                pass
-    return state
+            except Exception:  # noqa: BLE001
+                log.exception("官网更新历史写入失败")
+        emit_change()
+    return snapshot_state()
 
 
 # ---------------------------------------------------------------- 调度

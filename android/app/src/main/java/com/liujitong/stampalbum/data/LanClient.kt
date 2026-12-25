@@ -10,11 +10,15 @@ import java.io.BufferedReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.time.LocalDate
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -23,11 +27,14 @@ data class LanSyncReport(
     val remoteName: String, val pulled: Int, val pushed: Int,
     val imagesDown: Int, val imagesUp: Int, val conflicts: Int, val message: String,
 )
+class LanTrustExpiredException(message: String) : IllegalStateException(message)
 
 /** 局域网直传 v2 客户端：UDP 发现、PIN 配对、HMAC 签名、ETag 快照、LWW 智能双向合并与戳图传输。 */
 object LanClient {
     private const val MAGIC = "STAMPALBUM_DISCOVER_V2"
     private const val PROTOCOL = 2
+    private const val TRUST_PREFS = "stampalbum_lan_trust"
+    private const val MAX_SCAN_PREFIXES = 3
 
     fun hmacHex(token: String, body: ByteArray): String {
         val mac = Mac.getInstance("HmacSHA256")
@@ -35,36 +42,204 @@ object LanClient {
         return mac.doFinal(body).joinToString("") { "%02x".format(it) }
     }
 
-    fun discover(timeoutMs: Int = 1600): List<LanPeer> {
-        val found = linkedMapOf<String, LanPeer>()
+    // ------------------------------------------------------------ 长期信任（免配对码）
+    private fun trustPrefs(context: Context) =
+        context.getSharedPreferences(TRUST_PREFS, Context.MODE_PRIVATE)
+
+    fun trustedRecords(context: Context): List<JSONObject> {
+        val all = trustPrefs(context).all
+        return all.values.mapNotNull { value ->
+            val raw = value as? String ?: return@mapNotNull null
+            runCatching { JSONObject(raw) }.getOrNull()?.takeIf { it.optString("secret").isNotBlank() }
+        }
+    }
+
+    fun trustedIds(context: Context): Set<String> =
+        trustedRecords(context).map { it.optString("device_id") }.filter { it.isNotBlank() }.toSet()
+
+    fun loadTrustSecret(context: Context, pcDeviceId: String): String? {
+        if (pcDeviceId.isBlank()) return null
+        return runCatching {
+            val raw = trustPrefs(context).getString("trust_$pcDeviceId", null)
+            if (raw.isNullOrBlank()) null else JSONObject(raw).optString("secret").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    fun saveTrust(context: Context, pcDeviceId: String, secret: String, name: String, host: String, port: Int) {
+        if (pcDeviceId.isBlank() || secret.isBlank()) return
+        val json = JSONObject().apply {
+            put("device_id", pcDeviceId)
+            put("secret", secret)
+            put("name", name)
+            put("host", host)
+            put("port", port)
+            put("saved_at", System.currentTimeMillis())
+        }
+        trustPrefs(context).edit().putString("trust_$pcDeviceId", json.toString()).apply()
+    }
+
+    fun removeTrust(context: Context, pcDeviceId: String) {
+        if (pcDeviceId.isBlank()) return
+        trustPrefs(context).edit().remove("trust_$pcDeviceId").apply()
+    }
+
+    fun clearAllTrust(context: Context) {
+        trustPrefs(context).edit().clear().apply()
+    }
+
+    // ------------------------------------------------------------ 热点/局域网地址扫描
+    internal fun scanPrefixFor(ip: String): String? {
+        val clean = ip.trim().substringBefore("/").substringBefore(":")
+        val parts = clean.split(".")
+        if (parts.size != 4) return null
+        val nums = parts.map { it.toIntOrNull() ?: return null }
+        if (nums.any { it !in 0..255 }) return null
+        if (nums[0] == 127 || (nums[0] == 169 && nums[1] == 254)) return null
+        return "${nums[0]}.${nums[1]}.${nums[2]}"
+    }
+
+    internal fun subnetPrefixes(addresses: List<String>): List<String> =
+        addresses.mapNotNull { scanPrefixFor(it) }.distinct().take(MAX_SCAN_PREFIXES)
+
+    private fun localIpv4Addresses(): List<String> {
+        val result = mutableListOf<String>()
         try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return result
+            while (interfaces.hasMoreElements()) {
+                val nif = interfaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val name = nif.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun") ||
+                    name.startsWith("ppp") || name.startsWith("dummy")) continue
+                for (address in nif.inetAddresses) {
+                    val ipv4 = address as? Inet4Address ?: continue
+                    val host = ipv4.hostAddress
+                    if (ipv4.isLoopbackAddress || host.isNullOrBlank()) continue
+                    result.add(host)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    private fun parseHostPort(text: String, defaultPort: Int = 8765): Pair<String, Int> {
+        val raw = text.trim().removePrefix("http://").substringBefore("/")
+        val host = raw.substringBefore(":")
+        val port = if (raw.count { it == ':' } == 1) raw.substringAfter(":").toIntOrNull() ?: defaultPort else defaultPort
+        return host to port
+    }
+
+    private fun probePeer(host: String, port: Int = 8765, timeoutMs: Int = 350): LanPeer? {
+        if (host.isBlank()) return null
+        return runCatching {
+            val (code, bytes, _) = request(
+                "GET", "http://$host:$port/api/info", null, emptyMap(),
+                connectTimeout = timeoutMs, readTimeout = timeoutMs + 120,
+            )
+            if (code !in 200..299) return null
+            val json = JSONObject(String(bytes, Charsets.UTF_8))
+            if (json.optString("app") != "StampAlbum") return null
+            LanPeer(
+                json.optString("name").ifBlank { host }, host, port,
+                json.optString("device_id"),
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * 自动发现：
+     * 1) 先探测已信任/上次连接的电脑 IP（最快，无需广播）；
+     * 2) UDP 广播 + 各网卡 /24 定向广播；
+     * 3) 未发现时并发 TCP 扫描本机各网卡所在 /24（覆盖手机开热点给电脑的场景）。
+     */
+    fun discover(context: Context? = null, timeoutMs: Int = 1600): List<LanPeer> {
+        val found = linkedMapOf<String, LanPeer>()
+        val savedHosts = mutableListOf<Pair<String, Int>>()
+
+        if (context != null) {
+            trustedRecords(context).forEach { rec ->
+                val host = rec.optString("host")
+                val port = rec.optInt("port", 8765)
+                if (host.isNotBlank()) savedHosts.add(host to port)
+            }
+            val last = context.getSharedPreferences("stampalbum", Context.MODE_PRIVATE)
+                .getString("lan_ip", "") ?: ""
+            if (last.isNotBlank()) savedHosts.add(parseHostPort(last))
+        }
+        savedHosts.distinct().take(4).forEach { (host, port) ->
+            probePeer(host, port, 300)?.let { found["${it.ip}:${it.port}"] = it }
+        }
+
+        // UDP 广播（同一 Wi-Fi 下秒级发现）
+        runCatching {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
-                socket.soTimeout = 400
                 val data = MAGIC.toByteArray(Charsets.UTF_8)
                 val targets = mutableSetOf("255.255.255.255")
+                localIpv4Addresses().forEach { ip ->
+                    scanPrefixFor(ip)?.let { targets.add("$it.255") }
+                }
                 runCatching {
                     val local = socket.localAddress?.hostAddress ?: ""
-                    val parts = local.split(".")
-                    if (parts.size == 4) targets.add(parts[0] + "." + parts[1] + "." + parts[2] + ".255")
+                    scanPrefixFor(local)?.let { targets.add("$it.255") }
                 }
                 targets.forEach { target ->
-                    runCatching { socket.send(DatagramPacket(data, data.size, InetAddress.getByName(target), 8766)) }
+                    runCatching {
+                        socket.send(DatagramPacket(data, data.size, InetAddress.getByName(target), 8766))
+                    }
                 }
                 val deadline = System.currentTimeMillis() + timeoutMs
                 while (System.currentTimeMillis() < deadline) {
+                    val remaining = (deadline - System.currentTimeMillis()).toInt()
+                    if (remaining <= 0) break
+                    socket.soTimeout = remaining.coerceAtMost(280)
                     val buffer = ByteArray(1024)
                     val packet = DatagramPacket(buffer, buffer.size)
-                    try { socket.receive(packet) } catch (_: Exception) { break }
+                    try {
+                        socket.receive(packet)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        if (found.isNotEmpty()) break
+                        continue
+                    } catch (_: Exception) {
+                        break
+                    }
                     val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
                     val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
                     if (json.optString("app") != "StampAlbum") continue
                     val ip = packet.address.hostAddress ?: continue
-                    val peer = LanPeer(json.optString("name").ifBlank { ip }, ip, json.optInt("port", 8765), json.optString("device_id"))
+                    val peer = LanPeer(
+                        json.optString("name").ifBlank { ip }, ip, json.optInt("port", 8765),
+                        json.optString("device_id"),
+                    )
                     found["$ip:${peer.port}"] = peer
                 }
             }
-        } catch (_: Exception) {
+        }
+
+        // UDP 被热点/系统拦截时，扫描本机所在网段（覆盖手机热点 192.168.43.x 等）
+        if (found.isEmpty()) {
+            val ips = localIpv4Addresses()
+            val prefixes = linkedSetOf<String>()
+            savedHosts.forEach { (host, _) -> scanPrefixFor(host)?.let { prefixes.add(it) } }
+            prefixes.addAll(subnetPrefixes(ips))
+            if (prefixes.isEmpty()) prefixes.addAll(listOf("192.168.43", "192.168.44", "192.168.137"))
+            val scanList = prefixes.distinct().take(MAX_SCAN_PREFIXES)
+            val executor = Executors.newFixedThreadPool(48)
+            try {
+                val futures = scanList.flatMap { p -> (1..254).map { "$p.$it" } }.map { host ->
+                    executor.submit<LanPeer?> { probePeer(host, 8765, 220) }
+                }
+                val deadline = System.currentTimeMillis() + 4000
+                for (future in futures) {
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0) break
+                    val peer = runCatching { future.get(remaining, TimeUnit.MILLISECONDS) }.getOrNull() ?: continue
+                    found["${peer.ip}:${peer.port}"] = peer
+                }
+            } finally {
+                executor.shutdownNow()
+            }
         }
         return found.values.toList()
     }
@@ -99,15 +274,36 @@ object LanClient {
         return json?.optString("error")?.takeIf { it.isNotBlank() } ?: "HTTP $code"
     }
 
-    fun handshake(host: String, port: Int, pin: String, deviceId: String, deviceName: String): JSONObject {
-        val body = JSONObject().put("pin", pin).put("device_id", deviceId).put("device_name", deviceName)
-            .toString().toByteArray(Charsets.UTF_8)
+    fun handshake(
+        host: String, port: Int, pin: String, deviceId: String, deviceName: String,
+        trustSecret: String? = null,
+    ): JSONObject {
+        val body = JSONObject().apply {
+            put("pin", pin)
+            put("device_id", deviceId)
+            put("device_name", deviceName)
+            if (!trustSecret.isNullOrBlank()) put("trust_secret", trustSecret)
+        }.toString().toByteArray(Charsets.UTF_8)
         val (code, bytes, _) = request("POST", "http://$host:$port/api/handshake", body,
             mapOf("Content-Type" to "application/json; charset=utf-8"))
-        if (code !in 200..299) throw IllegalStateException(errorMessage(bytes, code))
+        if (code !in 200..299) {
+            val json = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
+            val message = json?.optString("error")?.takeIf { it.isNotBlank() } ?: errorMessage(bytes, code)
+            if (json?.optBoolean("trust_failed") == true) throw LanTrustExpiredException(message)
+            throw IllegalStateException(message)
+        }
         val json = JSONObject(String(bytes, Charsets.UTF_8))
         if (json.optInt("protocol", 1) < PROTOCOL) throw IllegalStateException("电脑端版本过旧，请升级到 v3.0 及以上")
         return json
+    }
+
+    private fun fetchInfo(host: String, port: Int): JSONObject {
+        val (code, bytes, _) = request(
+            "GET", "http://$host:$port/api/info", null, emptyMap(),
+            connectTimeout = 2500, readTimeout = 4000,
+        )
+        if (code !in 200..299) return JSONObject()
+        return runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrDefault(JSONObject())
     }
 
     private fun fetchSnapshot(host: String, port: Int, token: String): JSONObject {
@@ -176,8 +372,34 @@ object LanClient {
     fun syncAll(context: Context, repo: Repository, host: String, port: Int, pin: String, progress: (String) -> Unit): LanSyncReport {
         val db = repo.sqlite()
         val localDevice = repo.deviceId()
-        progress("正在配对…")
-        val handshake = handshake(host, port, pin, localDevice, android.os.Build.MODEL ?: "Android")
+        val modelName = android.os.Build.MODEL ?: "Android"
+        // 先读取电脑端公开信息，用 device_id 查找本机保存的信任密钥（不传输 PIN）
+        val pcInfo = fetchInfo(host, port)
+        val pcId = pcInfo.optString("device_id")
+        val pcName = pcInfo.optString("device_name").ifBlank { pcInfo.optString("name").ifBlank { host } }
+        val savedSecret = loadTrustSecret(context, pcId)
+        var handshake: JSONObject
+        if (!savedSecret.isNullOrBlank()) {
+            progress("已信任电脑，免配对码连接中…")
+            try {
+                handshake = handshake(host, port, "", localDevice, modelName, savedSecret)
+            } catch (_: LanTrustExpiredException) {
+                removeTrust(context, pcId)
+                if (pin.length != 6) {
+                    throw IllegalStateException("电脑端已清除信任，请重新输入 6 位配对码")
+                }
+                progress("信任已失效，使用配对码重新配对…")
+                handshake = handshake(host, port, pin, localDevice, modelName, null)
+            }
+        } else {
+            if (pin.length != 6) throw IllegalStateException("首次连接请输入电脑端显示的 6 位配对码")
+            progress("首次配对中…")
+            handshake = handshake(host, port, pin, localDevice, modelName, null)
+        }
+        val freshSecret = handshake.optString("device_secret")
+        if (freshSecret.isNotBlank() && pcId.isNotBlank()) {
+            saveTrust(context, pcId, freshSecret, pcName, host, port)
+        }
         val token = handshake.getString("token")
         progress("正在获取电脑端快照…")
         val snapshot = fetchSnapshot(host, port, token)

@@ -158,7 +158,7 @@ class StatsPage(QWidget):
         self.pivot.currentItemChanged.connect(lambda _: self._on_tab_changed())
         self._current_key = "日戳统计"
         self._rows_data: list[list[str]] = []
-        self.ctx.data_changed.connect(self.refresh)
+        widgets.safe_connect(self.ctx.data_changed, self.refresh, "统计中心")
         self.refresh()
 
     def _on_tab_changed(self):

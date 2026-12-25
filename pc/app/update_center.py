@@ -1,12 +1,16 @@
 """官网更新后台控制器：页面切换/关闭对话框后任务继续运行，供 UI 轮询状态。"""
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import threading
 from typing import Callable, Optional
 
 from . import official
 from .db import connect, get_meta, set_meta
+
+log = logging.getLogger(__name__)
 
 
 class UpdateController:
@@ -41,12 +45,17 @@ class UpdateController:
         for callback in list(self._listeners):
             try:
                 callback(snapshot)
-            except Exception:
-                pass
+            except Exception:  # noqa: BLE001
+                log.exception("更新状态监听器执行失败")
 
     def snapshot(self) -> dict:
+        """返回与后台线程完全隔离的深拷贝快照，避免 json 序列化遍历到正在修改的对象。"""
         with self._lock:
-            return json.loads(json.dumps(self._state, ensure_ascii=False))
+            try:
+                return copy.deepcopy(self._state)
+            except Exception:  # noqa: BLE001
+                log.exception("复制更新状态快照失败")
+                return {}
 
     @property
     def running(self) -> bool:
@@ -75,9 +84,10 @@ class UpdateController:
         self._stop_event = threading.Event()
         stop_event = self._stop_event
 
-        def on_change(state: dict) -> None:
+        def on_change(snapshot: dict) -> None:
+            # official.run_update_job 已传入独立快照；再复制一层防止监听器改动内部状态
             with self._lock:
-                self._state = state
+                self._state = copy.deepcopy(snapshot)
             self._notify()
 
         def target() -> None:
@@ -86,10 +96,26 @@ class UpdateController:
                     self.db_path, jobs=jobs, mode=mode, concurrency=concurrency,
                     dry_run=dry_run, stop_event=stop_event, on_change=on_change,
                 )
+            except Exception:  # noqa: BLE001
+                log.exception("官网更新后台线程异常")
                 with self._lock:
-                    self._state = result
+                    failed_state = copy.deepcopy(self._state) if isinstance(self._state, dict) else {}
+                    failed_state["status"] = "failed"
+                    failed_state["errors"] = list(failed_state.get("errors") or []) + [
+                        "更新任务意外中断，详情已写入 error.log"
+                    ]
+                    self._state = failed_state
+            else:
+                with self._lock:
+                    self._state = copy.deepcopy(result)
             finally:
                 self._notify()
+                final = self.snapshot()
+                log.info(
+                    "官网更新线程结束：id=%s status=%s added=%s updated=%s failed=%s",
+                    final.get("id", ""), final.get("status", ""), final.get("added", 0),
+                    final.get("updated", 0), final.get("failed", 0),
+                )
 
         # 使用 run_update_job 返回的新字典，避免和旧 state 混用
         with self._lock:
@@ -100,6 +126,7 @@ class UpdateController:
                 "updated": 0, "unchanged": 0, "missing": 0, "failed": 0, "results": [], "logs": [],
                 "errors": [],
             }
+        log.info("启动官网更新：jobs=%s mode=%s concurrency=%s dry_run=%s", len(jobs), mode, concurrency, dry_run)
         self._thread = threading.Thread(target=target, daemon=True, name="official-update")
         self._thread.start()
         return True

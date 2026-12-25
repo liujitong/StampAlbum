@@ -1,6 +1,8 @@
 """官网数据更新中心：省份/城市勾选、模式与并发、试运行、后台进度、结果表、日志与月度计划。"""
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QPlainTextEdit, QSplitter,
@@ -18,6 +20,8 @@ from .widgets import PageHeader, PillLabel, SurfaceCard, card_title
 STATUS_TEXT = {"running": ("运行中", "blue"), "starting": ("启动中", "blue"), "done": ("已完成", "green"),
                "stopped": ("已停止", "amber"), "failed": ("有失败", "red"), "interrupted": ("已中断", "amber")}
 
+log = logging.getLogger(__name__)
+
 
 class UpdatePage(QWidget):
     def __init__(self, ctx: AppContext, parent=None):
@@ -27,6 +31,15 @@ class UpdatePage(QWidget):
         self._last_log = ""
         self._last_result_key = None
         self._was_running = False
+        self._pending_finish: dict | None = None
+        # 记录已经通知过收尾刷新的任务 id，避免启动时重放旧任务，也兼容瞬间完成的小任务
+        try:
+            _last = ctx.update_controller.last_state()
+            self._notified_job_id = (
+                _last.get("id", "") if _last.get("status") in ("done", "failed", "stopped", "interrupted") else ""
+            )
+        except Exception:  # noqa: BLE001
+            self._notified_job_id = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
@@ -234,7 +247,7 @@ class UpdatePage(QWidget):
         self._timer.setInterval(350)
         self._timer.timeout.connect(self._poll)
         self._timer.start()
-        self.ctx.data_changed.connect(self._refresh_history)
+        widgets.safe_connect(self.ctx.data_changed, self._refresh_history, "官网更新历史")
         self._poll()
 
     # ------------------------------------------------------------ 区域树
@@ -415,6 +428,7 @@ class UpdatePage(QWidget):
             return
         self._last_log = ""
         self._last_result_key = None
+        self._pending_finish = None
         self.ctx.settings["update_concurrency"] = int(self.conc_spin.value())
         self.ctx.settings["update_mode"] = self._mode()
         self.ctx.save_settings()
@@ -422,6 +436,13 @@ class UpdatePage(QWidget):
 
     # ------------------------------------------------------------ 轮询刷新
     def _poll(self) -> None:
+        # Qt 定时器槽内绝不能抛出未捕获异常：记录到 error.log 并保持事件循环稳定
+        try:
+            self._poll_state()
+        except Exception:  # noqa: BLE001
+            log.exception("官网更新轮询刷新失败")
+
+    def _poll_state(self) -> None:
         state = self.ctx.update_controller.snapshot()
         running = self.ctx.update_controller.running and state.get("status") in ("running", "starting")
         status = state.get("status") or "idle"
@@ -467,14 +488,47 @@ class UpdatePage(QWidget):
             self._last_result_key = result_key
             self._render_results(results)
 
-        if self._was_running and not running:
-            self.ctx.notify_data_changed()
-            self._refresh_history()
-            if status == "done":
-                widgets.toast(self, "success", "官网更新完成",
-                              f"新增 {state.get('added', 0)} · 更新 {state.get('updated', 0)} · "
-                              f"疑似撤销 {state.get('missing', 0)}")
+        finished_new = (
+            not running and status in ("done", "failed", "stopped")
+            and bool(state.get("id")) and state.get("id") != self._notified_job_id
+        )
+        if (self._was_running and not running) or finished_new:
+            # 等后台线程完全结束并完成最终持久化后，再在下一轮事件循环安全刷新各页面
+            if not running:
+                self._notified_job_id = state.get("id") or self._notified_job_id
+            self._pending_finish = {
+                "id": state.get("id") or "",
+                "status": status,
+                "added": int(state.get("added") or 0),
+                "updated": int(state.get("updated") or 0),
+                "missing": int(state.get("missing") or 0),
+                "dry_run": bool(state.get("dry_run")),
+            }
+            QTimer.singleShot(0, self._finish_update_ui)
         self._was_running = running
+
+    def _finish_update_ui(self) -> None:
+        pending = self._pending_finish
+        self._pending_finish = None
+        if not pending or self.ctx.update_controller.running:
+            return
+        try:
+            self.ctx.notify_data_changed()
+        except Exception:  # noqa: BLE001
+            log.exception("更新完成后通知界面刷新失败")
+        try:
+            self._refresh_history()
+        except Exception:  # noqa: BLE001
+            log.exception("刷新更新历史失败")
+        if pending.get("status") == "done":
+            try:
+                widgets.toast(
+                    self, "success", "官网更新完成",
+                    f"新增 {pending.get('added', 0)} · 更新 {pending.get('updated', 0)} · "
+                    f"疑似撤销 {pending.get('missing', 0)}",
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("显示更新完成提示失败")
 
     def _render_results(self, results: list[dict]) -> None:
         self.result_table.setRowCount(len(results))

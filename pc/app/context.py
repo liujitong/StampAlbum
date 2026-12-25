@@ -1,6 +1,7 @@
 """应用上下文：数据库路径、配置、后台更新控制器、局域网服务与全局事件。"""
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from typing import Optional
@@ -62,7 +63,10 @@ class AppContext(QObject):
             self.main_window.on_theme_changed()
 
     def notify_data_changed(self) -> None:
-        self.data_changed.emit()
+        try:
+            self.data_changed.emit()
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).exception("数据变更通知分发失败")
 
     def log(self, kind: str, summary: str, device: str = "") -> None:
         try:

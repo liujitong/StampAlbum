@@ -208,3 +208,57 @@ def test_paired_devices_listing(server):
     _handshake(server)
     devices = server.paired_devices()
     assert len(devices) == 1 and devices[0]["name"] == "测试手机" and devices[0]["expires_in"] > 0
+
+
+def test_trusted_device_resume_after_restart_and_clear(seeded_db):
+    """首次 PIN 配对下发信任密钥；重启/轮换配对码后免 PIN 自动连接，清除信任后失效。"""
+    srv = lan.LanServer(seeded_db, host="127.0.0.1", port=0, discovery=False)
+    port = srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        first = requests.post(base + "/api/handshake", json={
+            "pin": srv.pin, "device_id": "redmi-k90", "device_name": "Redmi K90",
+        }, timeout=5)
+        assert first.status_code == 200
+        data = first.json()
+        secret = data["device_secret"]
+        assert data["trusted"] is True and len(secret) >= 32
+        # 信任密钥错误返回 trust_failed，且不影响后续正确恢复
+        bad = requests.post(base + "/api/handshake", json={
+            "pin": "", "device_id": "redmi-k90", "device_name": "Redmi K90", "trust_secret": "bad",
+        }, timeout=5)
+        assert bad.status_code == 401 and bad.json().get("trust_failed") is True
+        # 轮换配对码只作废临时令牌，不撤销信任
+        old_token = data["token"]
+        srv.rotate_pin()
+        assert not srv.check_token(old_token)
+        resumed = requests.post(base + "/api/handshake", json={
+            "pin": "", "device_id": "redmi-k90", "device_name": "Redmi K90", "trust_secret": secret,
+        }, timeout=5)
+        assert resumed.status_code == 200
+        resumed_data = resumed.json()
+        assert resumed_data["trusted"] is True and "device_secret" not in resumed_data
+        assert srv.check_token(resumed_data["token"])
+        devices = srv.paired_devices()
+        assert len(devices) == 1 and devices[0]["trusted"] is True
+    finally:
+        srv.stop()
+
+    # 模拟电脑端重启：从数据库恢复信任设备
+    srv2 = lan.LanServer(seeded_db, host="127.0.0.1", port=0, discovery=False)
+    port2 = srv2.start()
+    try:
+        assert srv2.trusted_count == 1
+        devices = srv2.paired_devices()
+        assert len(devices) == 1 and devices[0]["trusted"] is True and devices[0]["expires_in"] is None
+        again = srv2.handshake("", "redmi-k90", "Redmi K90", "127.0.0.1", trust_secret=secret)
+        assert again[0] == 200 and again[1]["trusted"] is True
+        srv2.clear_trusted()
+        assert srv2.trusted_count == 0
+        denied = srv2.handshake("", "redmi-k90", "Redmi K90", "127.0.0.1", trust_secret=secret)
+        assert denied[0] == 401 and denied[1].get("trust_failed") is True
+        # 清除信任后旧 PIN 仍可重新配对
+        repin = srv2.handshake(srv2.pin, "redmi-k90", "Redmi K90", "127.0.0.1")
+        assert repin[0] == 200 and repin[1].get("device_secret")
+    finally:
+        srv2.stop()

@@ -22,7 +22,7 @@ object AppUpdater {
     const val GITHUB_API = "https://api.github.com/repos/liujitong/StampAlbum/releases?per_page=30"
     const val GITEE_RELEASES = "https://gitee.com/liujitong/StampAlbum/releases"
     const val GITHUB_RELEASES = "https://github.com/liujitong/StampAlbum/releases"
-    const val FALLBACK_VERSION = "3.2.0"
+    const val FALLBACK_VERSION = "3.2.1"
     const val MAX_ASSET_BYTES = 300L * 1024 * 1024
     private const val UA = "StampAlbum-Android/3.2 (https://gitee.com/liujitong/StampAlbum)"
     private const val BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"

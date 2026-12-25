@@ -1,6 +1,8 @@
 """主窗口：FluentWindow 导航、快捷键、主题切换、窗口状态记忆与后台更新指示。"""
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtCore import QByteArray, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication
@@ -35,6 +37,14 @@ class MainWindow(FluentWindow):
         self.settings = settings
         self.ctx = AppContext(db_path, settings, self)
         self.ctx.main_window = self
+        # 参考“互传”：电脑端程序打开即自动监听局域网，手机开热点给电脑后可直接发现并同步
+        if settings.get("lan_auto_start", True):
+            try:
+                ok, error = self.ctx.start_lan(int(settings.get("lan_port") or 8765))
+                if not ok:
+                    logging.getLogger(__name__).warning("局域网服务自动启动失败：%s", error)
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning("局域网服务自动启动异常：%s", exc)
         self.setObjectName("MainWindow")
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1300, 850)

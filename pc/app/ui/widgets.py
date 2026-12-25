@@ -1,6 +1,7 @@
 """通用现代组件：渐变卡片、指标卡、环形进度、迷你进度条、状态胶囊、空状态、提示封装。"""
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 from PySide6.QtCore import QRectF, Qt, QSize
@@ -10,6 +11,58 @@ from qfluentwidgets import (BodyLabel, CaptionLabel, FluentIcon, IconWidget, Inf
                             MessageBox, StrongBodyLabel, SubtitleLabel, TitleLabel)
 
 from . import theme
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def clear_layout(layout, *, max_depth: int = 50) -> None:
+    """安全清空任意 Qt 布局。
+
+    兼容普通 QLayoutItem 与 qfluentwidgets FlowLayout（其 takeAt 直接返回 QWidget）。
+    清理时先把控件从父级移除并 deleteLater，避免刷新过程中出现重影或悬空布局项。
+    """
+    if layout is None or max_depth <= 0:
+        return
+    while layout.count():
+        item = layout.takeAt(0)
+        if item is None:
+            continue
+        if isinstance(item, QWidget):
+            widget = item
+            child_layout = None
+        else:
+            widget = item.widget() if hasattr(item, "widget") else None
+            child_layout = item.layout() if hasattr(item, "layout") else None
+        if widget is not None:
+            try:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+            except RuntimeError:
+                # 底层 C++ 对象已销毁，无需继续处理
+                pass
+            continue
+        if child_layout is not None:
+            clear_layout(child_layout, max_depth=max_depth - 1)
+            try:
+                child_layout.deleteLater()
+            except (AttributeError, RuntimeError):
+                pass
+    try:
+        layout.invalidate()
+    except (AttributeError, RuntimeError):
+        pass
+
+
+def safe_connect(signal, callback, label: str = "") -> None:
+    """连接 UI 刷新回调；单个页面刷新失败时只记录日志，不中断其它页面或事件循环。"""
+    def _guarded(*_args) -> None:
+        try:
+            callback()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("界面刷新失败（%s）", label or getattr(callback, "__name__", "callback"))
+
+    signal.connect(_guarded)
 
 
 def icon_pixmap(icon: FluentIcon, color: QColor | None = None, size: int = 20):

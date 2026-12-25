@@ -1,9 +1,12 @@
 """邮戳集邮册 PC 端入口（v3.2）。"""
 from __future__ import annotations
 
+import faulthandler
 import logging
 import sqlite3
 import sys
+import threading
+import traceback
 from pathlib import Path
 
 # 允许从 pc 目录直接运行
@@ -21,13 +24,85 @@ from app.ui import theme
 from app.ui.main_window import MainWindow
 
 
+_CRASH_FILE = None
+_QT_MSG_HANDLER = None
+_QT_PREV_HANDLER = None
+
+
 def _setup_logging() -> None:
+    """日志、未捕获异常、原生崩溃全部写入程序目录，便于定位“无提示闪退”。"""
+    global _CRASH_FILE, _QT_MSG_HANDLER, _QT_PREV_HANDLER
     try:
-        log_path = settings_path().parent / "error.log"
+        base = settings_path().parent
+        base.mkdir(parents=True, exist_ok=True)
+        log_path = base / "error.log"
         logging.basicConfig(
-            filename=str(log_path), level=logging.WARNING,
+            filename=str(log_path), filemode="a", level=logging.INFO, force=True,
             format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8",
         )
+    except Exception:
+        pass
+
+    # 原生访问冲突/段错误等致命崩溃：faulthandler 把线程栈写入 crash.log
+    try:
+        crash_path = settings_path().parent / "crash.log"
+        _CRASH_FILE = open(crash_path, "a", encoding="utf-8")
+        faulthandler.enable(file=_CRASH_FILE, all_threads=True)
+    except Exception:
+        _CRASH_FILE = None
+
+    def _excepthook(exc_type, exc_value, exc_tb):
+        try:
+            logging.getLogger("stampalbum.crash").error(
+                "未捕获异常：%s", exc_type.__name__, exc_info=(exc_type, exc_value, exc_tb)
+            )
+        except Exception:
+            pass
+        try:
+            stream = sys.__stderr__ or sys.stderr
+            if stream is not None:
+                traceback.print_exception(exc_type, exc_value, exc_tb, file=stream)
+        except Exception:
+            pass
+
+    def _thread_excepthook(args):
+        try:
+            logging.getLogger("stampalbum.crash").error(
+                "后台线程未捕获异常（%s）",
+                getattr(args.thread, "name", "unknown"),
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+        except Exception:
+            pass
+
+    try:
+        sys.excepthook = _excepthook
+        threading.excepthook = _thread_excepthook
+    except Exception:
+        pass
+
+    # 捕获 Qt 的 Critical/Fatal 消息（普通警告不刷屏），辅助定位界面层崩溃
+    try:
+        from PySide6.QtCore import QtMsgType, qInstallMessageHandler
+
+        def _qt_handler(mode, context, message):
+            try:
+                if mode in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+                    logging.getLogger("stampalbum.qt").error("Qt 消息（%s）：%s", mode.name, message)
+            except Exception:
+                pass
+            try:
+                if callable(_QT_PREV_HANDLER):
+                    _QT_PREV_HANDLER(mode, context, message)
+                elif mode in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
+                    stream = sys.__stderr__ or sys.stderr
+                    if stream is not None:
+                        stream.write(f"Qt {mode.name}: {message}\n")
+            except Exception:
+                pass
+
+        _QT_MSG_HANDLER = _qt_handler
+        _QT_PREV_HANDLER = qInstallMessageHandler(_QT_MSG_HANDLER)
     except Exception:
         pass
 
@@ -55,6 +130,7 @@ def main() -> int:
         configured = ""
     db_path = Path(configured) if configured else default_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    logging.info("启动 %s v%s；数据库=%s；程序目录=%s", APP_NAME, APP_VERSION, db_path, settings_path().parent)
 
     progress_dialog = QProgressDialog("正在检查数据库…", "", 0, 100)
     progress_dialog.setWindowTitle(APP_NAME)
@@ -114,7 +190,9 @@ def main() -> int:
 
     window = MainWindow(str(db_path), settings)
     window.show()
-    return app.exec()
+    rc = app.exec()
+    logging.info("程序正常退出，返回码=%s", rc)
+    return rc
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "邮戳集邮册"
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 SYNC_FORMAT_VERSION = 2
 
 
@@ -103,6 +103,7 @@ DEFAULT_SETTINGS = {
     "auto_update_scope": "imported",
     "window_geometry": "",
     "lan_port": 8765,
+    "lan_auto_start": True,
 }
 
 

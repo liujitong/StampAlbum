@@ -10,7 +10,8 @@ from .. import achievements as engine
 from .. import repo
 from ..context import AppContext
 from . import theme
-from .widgets import HBarChart, MiniBar, PageHeader, PillLabel, ProgressRing, SurfaceCard, card_title
+from .widgets import (HBarChart, MiniBar, PageHeader, PillLabel, ProgressRing, SurfaceCard,
+                      card_title, clear_layout, safe_connect)
 
 TIER_TONE = {1: "surface_alt", 2: "blue_soft", 3: "amber_soft", 4: "accent_soft", 5: "red_soft"}
 TIER_PILL = {1: "amber", 2: "blue", 3: "amber", 4: "primary", 5: "red"}
@@ -140,16 +141,12 @@ class AchievementsPage(QWidget):
         self.body.addWidget(self.wall_empty)
 
         self._summary: dict = {"items": []}
-        self.ctx.data_changed.connect(self.refresh)
+        safe_connect(self.ctx.data_changed, self.refresh, "成就中心")
         self.refresh()
 
     def _clear_layout(self, layout):
-        while layout.count():
-            item = layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-            elif item.layout():
-                self._clear_layout(item.layout())
+        # FlowLayout.takeAt 直接返回 QWidget，必须用兼容两种返回类型的清理函数
+        clear_layout(layout)
 
     def refresh(self):
         conn = self.ctx.connect()

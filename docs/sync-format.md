@@ -16,7 +16,7 @@ PC 端 `pc/app/sync.py` 与安卓端 `data/SyncManager.kt` 互通，`VERSION = 2
 {
   "format": "stamp-album-sync",
   "version": 2,
-  "app_version": "3.2.0",
+  "app_version": "3.2.1",
   "device_id": "设备唯一 ID",
   "device_name": "设备名",
   "exported_at": "2026-12-23T05:00:00.000Z",
