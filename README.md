@@ -1,12 +1,22 @@
-# 邮戳集邮册（StampAlbum）v3.2.2
+# 邮戳集邮册（StampAlbum）v3.2.3
 
-集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.2 将 PC 与安卓所有戳图展示统一为固定三行文案——**戳卡名称 / 网点全称 / 省·市·县**，按屏幕宽度与字体大小自动换行、完整显示不省略，并在多种屏幕宽度、字号与长文本压力场景下完成验证。
+集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.3 把「风景戳/文化日戳」改为**手动添加/删除的编号条目 + 从本局已上传戳卡图片中选择对应图片**，不再由系统自动拆分识别；本局无景戳时整块置灰不可编辑，旧版景戳文字与戳卡名无损迁移并尽可能自动关联唯一图片。
 
 - **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
 - **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
 - **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / ImageMeta / SyncLog；数据库 schema v4，旧 v3/v3.1 库启动时自动备份并无损升级
-- **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图 + 长期信任免配对码），双端互通；营业日程、营业时间、景图戳卡名、图片自定义名称全部随同步传播
+- **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图 + 长期信任免配对码），双端互通；营业日程、营业时间、风景戳/文化日戳条目及关联图片（按 `Image.UID`）、图片自定义名称全部随同步传播
 - **应用更新**：PC 与安卓内置更新模块，从 GitHub / Gitee Release 发现新版本、下载并校验 SHA-256，PC 自替换重启、安卓调起系统安装
+
+## v3.2.3 亮点（详见 [docs/release-notes-v3.2.3.md](docs/release-notes-v3.2.3.md) 与 [docs/v3.2.3-test-report.md](docs/v3.2.3-test-report.md)）
+
+| 方向 | 落地 |
+| --- | --- |
+| 风景戳/文化日戳改版 | 不再自动拆分识别；标题「风景戳/文化日戳」下是 `1、2、3、…` 编号条目，可手动添加、删除；每项填写风景戳/文化日戳名称，并通过弹窗从本局已上传戳卡图片中选择对应图片（显示缩略图、`#序号 名称`，可清除选择），不再手填「对应戳卡名称」 |
+| 本局无景戳 | 景戳状态为「本局无景戳」时，整个区域置灰并禁用添加/删除/编辑；切换回其他状态自动恢复，PC 与安卓一致 |
+| 旧数据无损迁移 | 不新增数据库列：读取旧版 `JingInformation` + `JingCards` 自动转换为新版条目，旧手填戳卡名保留为 `legacy` 提示、旧数量保留为 `qty` 提示；首次升级按旧戳卡名或景图名称唯一匹配本局图片（排除「日戳/营业」误配），多候选/无候选留待手选，不猜测；保存写入 `JingCards` 新格式 `{"v":2,"items":[{"name":"…","image":"<Image.UID>"}]}`，并回写 `JingInformation` 供统计/搜索/导出兼容；同步与局域网按 `Image.UID` 保持图片关联 |
+| 成就与体验 | 统计与「戳卡有名」成就统一兼容新旧格式，成就描述改为“为 10 种景图选择对应戳卡图片”；PC 在添加/删除/上传/改名/删除图片时保留未保存草稿，安卓选中图片高亮并打勾；双方保存后按有效图片 UID 清理 |
+| 测试与发布 | PC pytest **67 项全部通过**（新增 6 项景戳条目/迁移/匹配/成就测试，并重写 UI 冒烟场景编辑器测试）；安卓 JVM 单测 **22 项全部通过**（新增 6 项 `ScenesEntriesTest`）；安卓模拟器实测添加/删除/选图/保存持久化/无景戳置灰；打包版 v3.2.3 用真实工作库副本启动无异常；GitHub / Gitee Release 上传 4 个资产 |
 
 ## v3.2.2 亮点（详见 [docs/release-notes-v3.2.2.md](docs/release-notes-v3.2.2.md) 与 [docs/v3.2.2-test-report.md](docs/v3.2.2-test-report.md)）
 
@@ -32,7 +42,7 @@
 | --- | --- |
 | 营业日程 | 周一至周日拆成 7 个独立色块：营业绿、休息红、未知灰；点按循环切换；同时解析并展示官网 `opentime` / `todayTime` / `yytime` 营业时间，写入 `OpenHours`，旧的 `Time` 保持兼容摘要 |
 | 旧库无损升级 | `schema v4`：新增 OpenMon..OpenSun / OpenHours / Postmark.JingCards / Image.Name / ImageMeta.Name；旧 `Time` 文本（如“周一营业；周六不营业”）自动回填 7 天标记，其余字段、图片 BLOB、跑戳记录、旧历史列全部原样保留；PC 启动升级前自动备份；迁移幂等 |
-| 景戳拆分与戳卡命名 | 按顿号、逗号、句号、分号、斜杠、竖线、换行拆分景图，支持 `*2`、`×3`、`（2枚）` 数量后缀；实时显示“识别到 N 种景图 · 合计 M 枚”；为每种景图填写对应戳卡名称（JingCards JSON），保留未变化景图的旧名称 |
+| 景戳拆分与戳卡命名 | （v3.2.3 起已改为手动添加/删除条目并选择对应戳卡图片）历史：按顿号、逗号、句号、分号、斜杠、竖线、换行拆分景图，支持 `*2`、`×3`、`（2枚）` 数量后缀；实时显示“识别到 N 种景图 · 合计 M 枚”；为每种景图填写对应戳卡名称（JingCards JSON），保留未变化景图的旧名称 |
 | 图片自定义命名 | 每张上传图片可改名（如“日戳”“风景戳·黄山迎客松”），PC 与安卓详情页、画廊标题、大图查看、导出/同步、画廊搜索均使用自定义名称 |
 | 应用内更新 | 更新源可选自动（Gitee + GitHub）/ 仅 Gitee / 仅 GitHub；版本比较、资产筛选、HTTPS 下载、SHA-256 强制校验、失败清理；PC 仅打包版支持自替换重启；安卓通过 FileProvider 调起系统安装 |
 | 移除早期地图功能 | 删除 PC/安卓地图页面、地理计算、定位设置、高德 Key 配置与相关文档/测试/构建说明；区划数据仅保留省/市名称用于筛选与官网更新任务；旧库历史列仅作兼容保留，不再读取写入 |
@@ -82,7 +92,7 @@
 打包 exe（已内置 `china_regions.json`）：
 
     python pc/build.py
-    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.2-PC.exe
+    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.3-PC.exe
     # 数据库 Post.db 放在 exe 同目录（或同目录 data/ 下）
 
 ## 快速开始（安卓）
@@ -112,7 +122,7 @@
 
 ## 数据同步（同一页面）
 
-- **同步包**：导出（可选压缩图片、可选仅导出自某时间之后的增量）→ 通过任意方式传到另一设备 → 导入页「预览」查看新增/更新/删除数量 → 「应用」。导入前自动备份；包内每个文件校验 SHA-256。营业日程、营业时间、景图戳卡名、图片自定义名称均随包同步；旧版同步包缺少这些字段时保留本地值。
+- **同步包**：导出（可选压缩图片、可选仅导出自某时间之后的增量）→ 通过任意方式传到另一设备 → 导入页「预览」查看新增/更新/删除数量 → 「应用」。导入前自动备份；包内每个文件校验 SHA-256。营业日程、营业时间、风景戳/文化日戳条目（关联图片按 `Image.UID`）、图片自定义名称均随包同步；旧版同步包缺少这些字段时保留本地值，旧格式景戳文字在接收端按同样规则无损转换。
 - **局域网直传**（手机个人热点 → 电脑，或同一 Wi-Fi）：
   1. PC 端打开程序即自动监听 8765（设置 `lan_auto_start=true`，默认开启）；同步页显示地址、6 位配对码与二维码；
   2. 手机开「个人热点」让电脑连接（或两者连同一 Wi-Fi），安卓端打开「数据同步 → 局域网直传」会自动发现电脑；
@@ -125,13 +135,15 @@
 ## 应用程序内更新
 
 - 入口：PC「设置 → 应用更新」，安卓「设置 → 应用更新」；更新源可选自动（Gitee + GitHub）、仅 Gitee、仅 GitHub；支持打开设置/启动时自动检查。
-- Release 资产命名：`StampAlbum-3.2.2-PC.exe`、`StampAlbum-3.2.2-Android.apk`、`StampAlbum-3.2.2-Android-debug.apk`、`SHA256SUMS.txt`。
+- Release 资产命名：`StampAlbum-3.2.3-PC.exe`、`StampAlbum-3.2.3-Android.apk`、`StampAlbum-3.2.3-Android-debug.apk`、`SHA256SUMS.txt`。
 - 安全：只接受 HTTPS 资产链接；下载先写 `.part`，APK 检查 ZIP 文件头；Release 附带校验文件时强制比对 SHA-256，不匹配立即删除；PC 安装脚本做 PID 等待与重试并记录 `apply_update.log`；安卓通过 FileProvider 授权安装。
 - 发布：`scripts/publish_release.ps1` 可把 `dist/` 资产发布到 Gitee 与 GitHub Release。
 
 ## 目录文档
 
 - [docs/design-research.md](docs/design-research.md) — 界面、同步与并发调研
+- [docs/v3.2.3-test-report.md](docs/v3.2.3-test-report.md) — v3.2.3 测试总结
+- [docs/release-notes-v3.2.3.md](docs/release-notes-v3.2.3.md) — v3.2.3 Release 说明
 - [docs/v3.2.2-test-report.md](docs/v3.2.2-test-report.md) — v3.2.2 测试总结
 - [docs/release-notes-v3.2.2.md](docs/release-notes-v3.2.2.md) — v3.2.2 Release 说明
 - [docs/v3.2.1-test-report.md](docs/v3.2.1-test-report.md) — v3.2.1 测试总结

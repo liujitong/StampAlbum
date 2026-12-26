@@ -696,8 +696,9 @@ class Repository(private val helper: StampDb) {
                     "WHERE (p.DeletedAt IS NULL OR p.DeletedAt='') AND (pm.DeletedAt IS NULL OR pm.DeletedAt='')", null
             ).use { c ->
                 while (c.moveToNext()) {
-                    Scenes.parseScenes(c.getString(0)).forEach { sceneNames.add(it.name) }
-                    jingCards += Scenes.parseCards(c.getString(1)).size
+                    val info = c.getString(0); val cards = c.getString(1)
+                    sceneNames.addAll(Scenes.sceneNames(info, cards))
+                    jingCards += Scenes.namedCardCount(info, cards)
                 }
             }
         }

@@ -1,8 +1,8 @@
 param(
     [string]$Owner = "liujitong",
     [string]$Repo = "StampAlbum",
-    [string]$Tag = "v3.2.2",
-    [string]$Title = "邮戳集邮册 v3.2.2",
+    [string]$Tag = "v3.2.3",
+    [string]$Title = "邮戳集邮册 v3.2.3",
     [string]$NotesFile = "",
     [string]$GiteeTokenFile = "",
     [string]$GithubTokenFile = "",
@@ -14,14 +14,14 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-if (-not $NotesFile) { $NotesFile = Join-Path $root "docs\release-notes-v3.2.2.md" }
+if (-not $NotesFile) { $NotesFile = Join-Path $root "docs\release-notes-v3.2.3.md" }
 if (-not $GiteeTokenFile) { $GiteeTokenFile = Join-Path $root "secrets\gitee_token.txt" }
 if (-not $GithubTokenFile) { $GithubTokenFile = Join-Path $root "secrets\github_token.txt" }
 $dist = Join-Path $root "dist"
 $assets = @(
-    "StampAlbum-3.2.2-PC.exe",
-    "StampAlbum-3.2.2-Android.apk",
-    "StampAlbum-3.2.2-Android-debug.apk",
+    "StampAlbum-3.2.3-PC.exe",
+    "StampAlbum-3.2.3-Android.apk",
+    "StampAlbum-3.2.3-Android-debug.apk",
     "SHA256SUMS.txt"
 )
 foreach ($asset in $assets) {

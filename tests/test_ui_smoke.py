@@ -109,26 +109,67 @@ def test_week_schedule_scene_editor_and_rename(window, qapp, seeded_db):
     dialog.hours_edit.setText("09:00-17:00")
     assert dialog.open_days() == [1, 1, 1, 1, 1, 1, 0]
     assert dialog.values()[-1] == "周一至周六 09:00-17:00"
-    # 景戳信息自动拆分计数并填写每个景图的戳卡名称
-    editor = SceneEditor("滕王阁、八一纪念馆/滕王阁", None)
-    assert "识别到 2 种景图" in editor.summary_label.text() and "合计 3 枚" in editor.summary_label.text()
-    assert list(editor.rows) == ["滕王阁", "八一纪念馆"]
-    editor.rows["滕王阁"].setText("纪念戳卡·滕王阁")
-    editor.update_text("滕王阁、八一纪念馆/滕王阁、叶坪")
-    assert editor.card_map()["滕王阁"] == "纪念戳卡·滕王阁"
-    assert "识别到 3 种景图" in editor.summary_label.text()
-    # 景戳信息与景图戳卡名一起保存
+    # v3.2.3：风景戳/文化日戳改为手动添加/删除 + 选择对应戳卡图片，无景戳置灰禁用
+    from app.ui.offices_page import ImagePickerDialog
+    conn = db.connect(seeded_db)
+    first_img = repo.list_images(conn, page.current_id)[0]
+    conn.close()
+    image_uid = first_img["UID"]
+    img_list = [{"uid": image_uid, "name": "日戳·首枚", "data": bytes(first_img["img"])}]
+    editor = SceneEditor([], img_list)
+    assert "风景戳/文化日戳" not in editor.count_label.text()
+    assert editor.empty_label.isVisibleTo(editor)
+    assert editor.add_button.isEnabled()
+    editor.add_entry()
+    editor.add_entry()
+    qapp.processEvents()
+    assert len(editor._entries) == 2
+    assert editor.entries() == []  # 空行不落库
+    editor._row_widgets[0]["name_edit"].setText("朱德旧居")
+    editor.set_entry_image(0, image_uid)
+    assert editor.entries() == [{"name": "朱德旧居", "image": image_uid, "legacy": "", "qty": 1}]
+    assert "日戳·首枚" in editor._row_widgets[0]["picker_btn"].text()
+    editor.add_entry()
+    editor._row_widgets[1]["name_edit"].setText("佑民寺")
+    editor.add_entry()
+    editor._row_widgets[2]["name_edit"].setText("待删除")
+    assert len(editor.entries()) == 3
+    editor.remove_entry(2)
+    assert [e["name"] for e in editor.entries()] == ["朱德旧居", "佑民寺"]
+    # 图片选择弹窗展示本局图片缩略图与名称
+    picker = ImagePickerDialog(img_list, image_uid, "朱德旧居")
+    assert any("日戳·首枚" in b.text() for b in picker.findChildren(type(editor.add_button)))
+    picker.close()
+    # 本局无景戳：置灰并禁止添加/删除/修改
+    editor.set_disabled(True)
+    qapp.processEvents()
+    assert editor.is_disabled() and not editor.add_button.isEnabled()
+    before = editor.entries()
+    editor.add_entry()
+    editor.remove_entry(0)
+    editor.set_entry_image(0, "")
+    editor._on_name_changed(0, "不应生效")
+    assert not editor._row_widgets[0]["name_edit"].isEnabled()
+    assert editor.entries() == before
+    editor.set_disabled(False)
+    assert editor.add_button.isEnabled()
+    # 保存跑戳记录：JingInformation 回写名称、JingCards 存结构化条目和图片 UID
     from PySide6.QtWidgets import QCheckBox, QLineEdit as QtLineEdit
     from qfluentwidgets import ComboBox, LineEdit
-    jing_edit = QtLineEdit("滕王阁、八一纪念馆/滕王阁")
+    ri_box = QCheckBox()
+    ri_box.setChecked(True)
+    jing_combo = ComboBox()
+    jing_combo.addItems(["未收集", "已收集", "本局无景戳"])
+    jing_combo.setCurrentIndex(1)
     note_edit = LineEdit()
     note_edit.setText("测试备注")
-    page._save_postmark(QCheckBox(), ComboBox(), note_edit, jing_edit, scene_editor=editor)
+    page._save_postmark(ri_box, jing_combo, note_edit, office=office, scene_editor=editor)
     conn = db.connect(seeded_db)
     saved = repo.get_office(conn, page.current_id)
     conn.close()
-    assert saved["JingCards"]
-    assert scenes.parse_cards(saved["JingCards"])["滕王阁"] == "纪念戳卡·滕王阁"
+    assert saved["JingInformation"] == "朱德旧居、佑民寺"
+    saved_entries = scenes.load_entries(saved["JingInformation"], saved["JingCards"])
+    assert [(e["name"], e["image"]) for e in saved_entries] == [("朱德旧居", image_uid), ("佑民寺", "")]
     # 图片改名（直接走仓储并刷新画廊）
     conn = db.connect(seeded_db)
     img = repo.list_images(conn, page.current_id)[0]

@@ -5,12 +5,12 @@ import io
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFormLayout, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-                               QPushButton, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QHeaderView,
+                               QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea, QSplitter,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, LineEdit,
                             PrimaryPushButton, PushButton, SearchLineEdit, StrongBodyLabel,
                             SwitchButton, TransparentToolButton)
@@ -190,66 +190,312 @@ class OfficeEditDialog(QDialog):
         ]
 
 
-class SceneEditor(QWidget):
-    """景戳详细信息实时拆分预览 + 每个景图对应的戳卡名称输入框。"""
+class ImagePickerDialog(QDialog):
+    """选择对应戳卡图片：列出本局已上传图片的缩略图与名称，点击即选中。"""
 
-    def __init__(self, jing_text: str, cards_raw: str | None, parent=None):
+    def __init__(self, images: list[dict], selected_uid: str = "", entry_name: str = "", parent=None):
         super().__init__(parent)
-        self.saved_cards = scenes.parse_cards(cards_raw)
-        self.values: dict[str, str] = {}
-        self.rows: dict[str, QLineEdit] = {}
-        self.summary_label = CaptionLabel("")
-        self.summary_label.setWordWrap(True)
+        self.selected_uid: str | None = None
+        self.setWindowTitle("选择对应的戳卡图片")
+        self.resize(480, 560)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+        root.addWidget(StrongBodyLabel("选择对应的戳卡图片"))
+        subtitle = CaptionLabel(
+            f"为「{entry_name.strip()}」选择对应的戳卡图片" if entry_name and entry_name.strip()
+            else "选择这一项对应的戳卡图片"
+        )
+        subtitle.setWordWrap(True)
+        root.addWidget(subtitle)
+        if not images:
+            empty = BodyLabel("还没有戳卡图片。请先关闭本窗口，在页面下方「戳卡图片」中上传或拍照后，再回来选择。")
+            empty.setWordWrap(True)
+            root.addWidget(empty)
+            root.addStretch(1)
+            close_btn = PrimaryPushButton("知道了")
+            close_btn.clicked.connect(self.reject)
+            root.addWidget(close_btn)
+            return
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        for idx, image in enumerate(images, 1):
+            uid = str(image.get("uid") or "")
+            name = image.get("name") or captions.UNNAMED_CARD
+            current = bool(uid and uid == selected_uid)
+            btn = PushButton(f"#{idx}  {name}" + ("  ✓ 当前已选" if current else ""))
+            btn.setMinimumHeight(72)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pixmap = QPixmap()
+            pixmap.loadFromData(image.get("data") or b"")
+            if not pixmap.isNull():
+                thumb = pixmap.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation)
+                btn.setIcon(QIcon(thumb))
+                btn.setIconSize(QSize(56, 56))
+            btn.clicked.connect(lambda _=False, value=uid: self._choose(value))
+            layout.addWidget(btn)
+        layout.addStretch(1)
+        scroll.setWidget(content)
+        root.addWidget(scroll, 1)
+        footer = QHBoxLayout()
+        if selected_uid:
+            clear_btn = PushButton("不关联图片（清除选择）")
+            clear_btn.clicked.connect(lambda: self._choose(""))
+            footer.addWidget(clear_btn)
+        footer.addStretch(1)
+        cancel_btn = PushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(cancel_btn)
+        root.addLayout(footer)
+
+    def _choose(self, uid: str) -> None:
+        self.selected_uid = uid or ""
+        self.accept()
+
+
+class SceneEditor(QWidget):
+    """风景戳/文化日戳手动条目：添加/删除，并为每项选择对应的戳卡图片。
+
+    本局无景戳（Status_jing=2）时整体置灰禁用；旧版自动拆分或手填戳卡名
+    在读取时转换为条目，旧文字名保留在 legacy 字段，不丢失。
+    """
+
+    changed = Signal()
+
+    def __init__(self, entries: list[dict] | None, images: list[dict] | None = None,
+                 disabled: bool = False, resolve_legacy: bool = False, parent=None):
+        super().__init__(parent)
+        self.images = list(images or [])
+        if resolve_legacy:
+            self._entries = scenes.resolve_legacy_images(entries or [], self.images)
+        else:
+            self._entries = scenes.normalize_entries(entries or [])
+        self._row_widgets: list[dict] = []
+        self._disabled = False
+        pal = theme.palette()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 4, 0, 0)
+        root.setSpacing(8)
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        header.addWidget(StrongBodyLabel("风景戳/文化日戳"))
+        self.count_label = CaptionLabel("")
+        header.addWidget(self.count_label)
+        header.addStretch(1)
+        self.add_button = PushButton(FluentIcon.ADD, "添加")
+        self.add_button.setToolTip("添加一项风景戳/文化日戳")
+        self.add_button.clicked.connect(self.add_entry)
+        header.addWidget(self.add_button)
+        root.addLayout(header)
+        self.hint_label = CaptionLabel("逐项填写风景戳/文化日戳名称，并选择对应的戳卡图片。")
+        self.hint_label.setWordWrap(True)
+        root.addWidget(self.hint_label)
+        self.disabled_label = CaptionLabel("本局无景戳：风景戳/文化日戳已置灰，不可编辑。")
+        self.disabled_label.setWordWrap(True)
+        self.disabled_label.setStyleSheet(f"color:{pal['muted']};")
+        self.disabled_label.setVisible(False)
+        root.addWidget(self.disabled_label)
+        self.empty_label = CaptionLabel("还没有添加风景戳/文化日戳，点击「添加」逐项填写。")
+        self.empty_label.setWordWrap(True)
+        root.addWidget(self.empty_label)
         self.rows_container = QWidget()
         self.rows_layout = QVBoxLayout(self.rows_container)
         self.rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.rows_layout.setSpacing(6)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
-        root.addWidget(self.summary_label)
+        self.rows_layout.setSpacing(8)
         root.addWidget(self.rows_container)
-        self.update_text(jing_text)
+        self._rebuild_rows()
+        self.set_disabled(disabled)
 
-    def update_text(self, text: str) -> None:
-        for name, edit in self.rows.items():
-            self.values[name] = edit.text()
+    def set_disabled(self, disabled: bool) -> None:
+        """本局无景戳时置灰并禁止编辑；切回其他状态后恢复。"""
+        self._disabled = bool(disabled)
+        if self._disabled:
+            effect = QGraphicsOpacityEffect(self)
+            effect.setOpacity(0.48)
+            self.setGraphicsEffect(effect)
+            self.setEnabled(False)
+        else:
+            self.setEnabled(True)
+            self.setGraphicsEffect(None)
+        self._update_state()
+
+    def is_disabled(self) -> bool:
+        return self._disabled
+
+    def _linked_image(self, uid: str):
+        if not uid:
+            return None
+        for idx, image in enumerate(self.images, 1):
+            if str(image.get("uid") or "") == uid:
+                return idx, image
+        return None
+
+    def _clear_rows(self) -> None:
         while self.rows_layout.count():
             item = self.rows_layout.takeAt(0)
             widget = item.widget()
             if widget:
                 widget.deleteLater()
-        self.rows = {}
-        parsed = scenes.parse_scenes(text)
-        if not parsed:
-            self.summary_label.setText("未识别到景图：可用顿号、逗号、句号、分号、斜杠等分隔多个景图。")
-            self.rows_container.setVisible(False)
-            return
-        total = sum(item["qty"] for item in parsed)
-        self.summary_label.setText(f"识别到 {len(parsed)} 种景图 · 合计 {total} 枚（可填写对应戳卡名称）")
-        self.rows_container.setVisible(True)
-        for index, scene in enumerate(parsed, 1):
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            name = scene["name"]
-            qty = f" ×{scene['qty']}" if scene["qty"] > 1 else ""
-            label = BodyLabel(f"{index}. {name}{qty}")
-            label.setMinimumWidth(110)
-            label.setMaximumWidth(130)
-            label.setWordWrap(True)
-            edit = LineEdit()
-            edit.setPlaceholderText("对应戳卡名称，如：日戳 / 风景 / 纪念戳卡")
-            edit.setText(self.values.get(name, self.saved_cards.get(name, "")))
-            edit.setMinimumHeight(32)
-            self.rows[name] = edit
-            row.addWidget(label)
-            row.addWidget(edit, 1)
-            wrapper = QWidget()
-            wrapper.setLayout(row)
-            self.rows_layout.addWidget(wrapper)
+        self._row_widgets = []
 
-    def card_map(self) -> dict[str, str]:
-        return {name: edit.text().strip() for name, edit in self.rows.items()}
+    def _rebuild_rows(self) -> None:
+        self._clear_rows()
+        pal = theme.palette()
+        for index, entry in enumerate(self._entries):
+            frame = QFrame()
+            frame.setObjectName("SceneEntryRow")
+            frame.setStyleSheet(
+                f"QFrame#SceneEntryRow{{background:{pal['surface_alt']}; "
+                f"border:1px solid {pal['border']}; border-radius:10px;}}"
+            )
+            body = QVBoxLayout(frame)
+            body.setContentsMargins(10, 8, 10, 8)
+            body.setSpacing(6)
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            num_label = StrongBodyLabel(f"{index + 1}、")
+            num_label.setMinimumWidth(26)
+            top.addWidget(num_label)
+            name_edit = LineEdit()
+            name_edit.setPlaceholderText("风景戳/文化日戳名称（如：朱德旧居）")
+            name_edit.setText(entry.get("name") or "")
+            name_edit.setMinimumHeight(32)
+            name_edit.textChanged.connect(lambda text, i=index: self._on_name_changed(i, text))
+            top.addWidget(name_edit, 1)
+            delete_btn = TransparentToolButton(FluentIcon.DELETE)
+            delete_btn.setToolTip("删除这一项")
+            delete_btn.clicked.connect(lambda _=False, i=index: self.remove_entry(i))
+            top.addWidget(delete_btn)
+            body.addLayout(top)
+            picker_btn = PushButton(FluentIcon.PHOTO, "选择对应的戳卡图片")
+            picker_btn.setMinimumHeight(34)
+            picker_btn.setToolTip("从本局已上传的戳卡图片中选择对应图片")
+            picker_btn.clicked.connect(lambda _=False, i=index: self._open_picker(i))
+            body.addWidget(picker_btn)
+            legacy_label = CaptionLabel("")
+            legacy_label.setWordWrap(True)
+            legacy_label.setStyleSheet(f"color:{pal['muted']};")
+            legacy_label.setVisible(False)
+            body.addWidget(legacy_label)
+            self.rows_layout.addWidget(frame)
+            self._row_widgets.append({
+                "frame": frame, "num_label": num_label, "name_edit": name_edit,
+                "delete_btn": delete_btn, "picker_btn": picker_btn, "legacy_label": legacy_label,
+            })
+        self._refresh_rows()
+
+    def _refresh_rows(self) -> None:
+        for index, widgets in enumerate(self._row_widgets):
+            if index >= len(self._entries):
+                break
+            entry = self._entries[index]
+            widgets["num_label"].setText(f"{index + 1}、")
+            self._render_picker_button(widgets["picker_btn"], entry)
+            uid = entry.get("image") or ""
+            linked = self._linked_image(uid)
+            notes = []
+            if entry.get("legacy") and linked is None:
+                notes.append(f"旧版戳卡名：{entry['legacy']}")
+            if int(entry.get("qty") or 1) > 1:
+                notes.append(f"旧版记录：{entry['qty']} 枚")
+            if uid and linked is None:
+                notes.append("原戳卡图片已删除或未同步，请重新选择")
+            elif notes:
+                notes.append("请选择对应的戳卡图片")
+            legacy_text = " · ".join(notes)
+            widgets["legacy_label"].setText(legacy_text)
+            widgets["legacy_label"].setVisible(bool(legacy_text))
+        self._update_state()
+
+    def _render_picker_button(self, button: PushButton, entry: dict) -> None:
+        uid = entry.get("image") or ""
+        linked = self._linked_image(uid)
+        if linked is None:
+            if uid:
+                button.setText("戳卡图片已删除，点击重新选择")
+            else:
+                button.setText("选择对应的戳卡图片")
+            button.setIcon(FluentIcon.PHOTO)
+            button.setIconSize(QSize(18, 18))
+            return
+        idx, image = linked
+        name = image.get("name") or captions.UNNAMED_CARD
+        button.setText(f"对应戳卡图片：#{idx} {name}")
+        pixmap = QPixmap()
+        pixmap.loadFromData(image.get("data") or b"")
+        if not pixmap.isNull():
+            thumb = pixmap.scaled(30, 30, Qt.AspectRatioMode.KeepAspectRatio,
+                                  Qt.TransformationMode.SmoothTransformation)
+            button.setIcon(QIcon(thumb))
+            button.setIconSize(QSize(30, 30))
+        else:
+            button.setIcon(FluentIcon.PHOTO)
+            button.setIconSize(QSize(18, 18))
+
+    def _update_state(self) -> None:
+        count = len(self._entries)
+        self.count_label.setText(f"共 {count} 项" if count else "")
+        self.empty_label.setVisible(count == 0)
+        self.empty_label.setText(
+            "本局无景戳，无需填写风景戳/文化日戳。" if self._disabled
+            else "还没有添加风景戳/文化日戳，点击「添加」逐项填写。"
+        )
+        self.hint_label.setVisible(not self._disabled)
+        self.disabled_label.setVisible(self._disabled)
+
+    def _on_name_changed(self, index: int, text: str) -> None:
+        if self._disabled:
+            return
+        if 0 <= index < len(self._entries):
+            self._entries[index]["name"] = text
+            self.changed.emit()
+
+    def add_entry(self) -> None:
+        if self._disabled:
+            return
+        self._entries.append({"name": "", "image": "", "legacy": "", "qty": 1})
+        self._rebuild_rows()
+        if self._row_widgets:
+            self._row_widgets[-1]["name_edit"].setFocus()
+        self.changed.emit()
+
+    def remove_entry(self, index: int) -> None:
+        if self._disabled or not (0 <= index < len(self._entries)):
+            return
+        del self._entries[index]
+        self._rebuild_rows()
+        self.changed.emit()
+
+    def _open_picker(self, index: int) -> None:
+        if self._disabled or not (0 <= index < len(self._entries)):
+            return
+        entry = self._entries[index]
+        dialog = ImagePickerDialog(
+            self.images, entry.get("image") or "", entry.get("name") or "", self
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.selected_uid is not None:
+            self.set_entry_image(index, dialog.selected_uid)
+
+    def set_entry_image(self, index: int, uid: str) -> None:
+        if self._disabled or not (0 <= index < len(self._entries)):
+            return
+        self._entries[index]["image"] = str(uid or "").strip()
+        self._refresh_rows()
+        self.changed.emit()
+
+    def entries(self) -> list[dict]:
+        """返回当前界面的条目（含未保存的名称与选图），空行已丢弃。"""
+        if not self._disabled:
+            for index, widgets in enumerate(self._row_widgets):
+                if index < len(self._entries):
+                    self._entries[index]["name"] = widgets["name_edit"].text()
+        return scenes.normalize_entries(self._entries)
 
 
 class OfficesPage(QWidget):
@@ -264,6 +510,8 @@ class OfficesPage(QWidget):
         self._rows: list = []
         self._images: list[dict] = []
         self._current_office = None
+        self._scene_draft: tuple[int, list[dict]] | None = None
+        self.scene_editor = None
         self._loading = False
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -625,6 +873,7 @@ class OfficesPage(QWidget):
         self._images = [
             {
                 "id": row["ID"],
+                "uid": row["UID"] or "",
                 "data": bytes(row["img"]),
                 "name": row["Name"] or "",
                 "caption": captions.stamp_caption(
@@ -715,7 +964,7 @@ class OfficesPage(QWidget):
         jing_combo.addItems(["未收集", "已收集", "本局无景戳"])
         jing_combo.setCurrentIndex({0: 0, 1: 1, 2: 2}.get(jing, 0))
         jing_row = QHBoxLayout()
-        jing_row.addWidget(BodyLabel("风景戳"))
+        jing_row.addWidget(BodyLabel("风景戳/文化日戳"))
         jing_row.addStretch(1)
         jing_row.addWidget(jing_combo)
         pm_card.body.addLayout(jing_row)
@@ -723,16 +972,26 @@ class OfficesPage(QWidget):
         note_edit.setPlaceholderText("备注（如：跑戳日期、戳况）")
         note_edit.setText(office["Note"] or "")
         pm_card.body.addWidget(note_edit)
-        jing_edit = LineEdit()
-        jing_edit.setPlaceholderText("景戳详细信息：多个景图用顿号、逗号、斜杠、句号等分隔")
-        jing_edit.setText(office["JingInformation"] or "")
-        pm_card.body.addWidget(jing_edit)
-        scene_editor = SceneEditor(office["JingInformation"] or "", office["JingCards"], self)
-        jing_edit.textChanged.connect(scene_editor.update_text)
+        uses_draft = self._scene_draft is not None and self._scene_draft[0] == self.current_id
+        if self._scene_draft is not None and not uses_draft:
+            self._scene_draft = None
+        if uses_draft:
+            initial_entries = self._scene_draft[1]
+            resolve_legacy = False
+        else:
+            initial_entries = scenes.load_entries(office["JingInformation"] or "", office["JingCards"])
+            resolve_legacy = not scenes.is_entry_schema(office["JingCards"])
+        scene_editor = SceneEditor(initial_entries, self._images, disabled=(jing == 2),
+                                   resolve_legacy=resolve_legacy, parent=self)
+        self.scene_editor = scene_editor
+        jing_combo.currentIndexChanged.connect(lambda idx: scene_editor.set_disabled(idx == 2))
+        scene_editor.changed.connect(
+            lambda: setattr(self, "_scene_draft", (self.current_id, scene_editor.entries()))
+        )
         pm_card.body.addWidget(scene_editor)
         save_btn = PrimaryPushButton(FluentIcon.SAVE, "保存跑戳记录")
         save_btn.clicked.connect(
-            lambda: self._save_postmark(ri_switch, jing_combo, note_edit, jing_edit, office, scene_editor)
+            lambda: self._save_postmark(ri_switch, jing_combo, note_edit, office, scene_editor)
         )
         pm_card.body.addWidget(save_btn)
         self.detail_layout.addWidget(pm_card)
@@ -824,16 +1083,15 @@ class OfficesPage(QWidget):
         self.refresh()
         self.ctx.notify_data_changed()
 
-    def _save_postmark(self, ri_switch, jing_combo, note_edit, jing_edit, office=None, scene_editor=None) -> None:
+    def _save_postmark(self, ri_switch, jing_combo, note_edit, office=None, scene_editor=None) -> None:
         if self.current_id is None:
             return
-        jing_text = jing_edit.text().strip()
-        if scene_editor is not None:
-            merged = scenes.merge_cards(office["JingCards"] if office is not None else "",
-                                        jing_text, scene_editor.card_map())
-            cards_json = scenes.dump_cards(merged)
-        else:
-            cards_json = None
+        valid_uids = {str(img.get("uid")) for img in self._images if img.get("uid")}
+        entries = scenes.normalize_entries(
+            scene_editor.entries() if scene_editor is not None else [], valid_uids
+        )
+        jing_text = scenes.entries_info(entries)
+        cards_json = scenes.dump_entries(entries)
         conn = self.ctx.connect()
         try:
             repo.save_postmark(
@@ -843,6 +1101,7 @@ class OfficesPage(QWidget):
             self.ctx.log("edit", f"更新跑戳记录：{self._rows_name()}")
         finally:
             conn.close()
+        self._scene_draft = None
         widgets.toast(self, "success", "跑戳记录已保存")
         self.refresh()
         self.ctx.notify_data_changed()

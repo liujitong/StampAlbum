@@ -117,7 +117,7 @@ object AchievementEngine {
         Spec("jinginfo50", "curation", 2, "景戳图鉴", "记录 50 枚风景戳的图案信息", "jing_notes", 50.0, "枚", "📗", false),
         Spec("jingscene25", "curation", 2, "景图图鉴", "累计记录 25 种风景戳图案", "jing_scenes", 25.0, "种", "🏞️", false),
         Spec("jingscene100", "curation", 3, "百景入册", "累计记录 100 种风景戳图案", "jing_scenes", 100.0, "种", "🌄", false),
-        Spec("cardname10", "curation", 3, "戳卡有名", "为 10 种景图填写对应戳卡名称", "jing_cards", 10.0, "种", "🏷️", false),
+        Spec("cardname10", "curation", 3, "戳卡有名", "为 10 种景图选择对应戳卡图片", "jing_cards", 10.0, "种", "🏷️", false),
         Spec("namedimg20", "curation", 4, "名归其位", "为 20 张上传图片设置自定义名称", "named_images", 20.0, "张", "📝", false),
         Spec("backup1", "curation", 1, "未雨绸缪", "完成 1 次数据库备份", "backup_logs", 1.0, "次", "💾", false),
         Spec("backup5", "curation", 2, "备份习惯", "完成 5 次数据库备份", "backup_logs", 5.0, "次", "🧳", false),

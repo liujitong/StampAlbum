@@ -19,8 +19,8 @@ android {
         applicationId = "com.liujitong.stampalbum"
         minSdk = 26
         targetSdk = 37
-        versionCode = 7
-        versionName = "3.2.2"
+        versionCode = 8
+        versionName = "3.2.3"
     }
 
     signingConfigs {
@@ -70,4 +70,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
+    // 本地 JVM 单测需要真实的 org.json 实现（android.jar 桩会抛 RuntimeException）
+    testImplementation("org.json:json:20240303")
 }

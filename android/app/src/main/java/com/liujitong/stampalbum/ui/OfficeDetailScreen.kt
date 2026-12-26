@@ -3,6 +3,7 @@ package com.liujitong.stampalbum.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,21 +12,28 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddAPhoto
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -44,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,6 +66,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -72,6 +82,7 @@ import com.liujitong.stampalbum.data.OfficialApi
 import com.liujitong.stampalbum.data.Office
 import com.liujitong.stampalbum.data.Postmark
 import com.liujitong.stampalbum.data.Repository
+import com.liujitong.stampalbum.data.SceneEntry
 import com.liujitong.stampalbum.data.Scenes
 import com.liujitong.stampalbum.data.Schedule
 import com.liujitong.stampalbum.data.StampCaption
@@ -116,8 +127,9 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
     var statusRi by remember { mutableIntStateOf(0) }
     var statusJing by remember { mutableIntStateOf(0) }
     var note by remember { mutableStateOf("") }
-    var jingInfo by remember { mutableStateOf("") }
-    var jingCardsRaw by remember { mutableStateOf("") }
+    var sceneRows by remember { mutableStateOf<List<SceneEntry>>(emptyList()) }
+    var sceneLoadedOfficeId by remember { mutableStateOf(-1L) }
+    var pickerIndex by remember { mutableStateOf<Int?>(null) }
 
     fun applyOffice(value: Office) {
         province = value.province.orEmpty(); city = value.city.orEmpty(); county = value.county.orEmpty()
@@ -141,8 +153,17 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
         loaded.first?.let { applyOffice(it) }
         loaded.second?.let {
             statusRi = it.statusRi; statusJing = it.statusJing
-            note = it.note.orEmpty(); jingInfo = it.jingInfo.orEmpty()
-            jingCardsRaw = it.jingCards.orEmpty()
+            note = it.note.orEmpty()
+            if (sceneLoadedOfficeId != officeId) {
+                val loadedEntries = Scenes.loadEntries(it.jingInfo, it.jingCards)
+                sceneRows = if (Scenes.isStructured(it.jingCards)) loadedEntries
+                else Scenes.resolveLegacyImages(loadedEntries, loaded.third)
+                sceneLoadedOfficeId = officeId
+            }
+        }
+        if (loaded.second == null && sceneLoadedOfficeId != officeId) {
+            sceneRows = emptyList()
+            sceneLoadedOfficeId = officeId
         }
     }
 
@@ -193,14 +214,13 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
         takePicture.launch(uri)
     }
 
-    val scenes = remember(jingInfo, jingCardsRaw) { Scenes.scenesWithCards(jingInfo, jingCardsRaw) }
-    val sceneTotal = scenes.sumOf { it.qty }
-    val cardMap = Scenes.parseCards(jingCardsRaw)
-
-    fun updateCard(sceneName: String, value: String) {
-        val next = LinkedHashMap(cardMap)
-        if (value.isBlank()) next.remove(sceneName) else next[sceneName] = value
-        jingCardsRaw = Scenes.dumpCards(next)
+    val jingEditable = statusJing != 2
+    fun updateSceneRow(index: Int, updated: SceneEntry) {
+        if (index in sceneRows.indices) {
+            val next = sceneRows.toMutableList()
+            next[index] = updated
+            sceneRows = next
+        }
     }
 
     Scaffold(
@@ -392,37 +412,69 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
                             }, Modifier.weight(1f))
                     }
                     OutlinedTextField(note, { note = it }, label = { Text("备注") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(jingInfo, { jingInfo = it }, label = { Text("景戳详细信息") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-                    Text(
-                        if (scenes.isEmpty()) "未识别到景图：用顿号、逗号、句号、分号、斜杠等分隔多个景图"
-                        else "识别到 ${scenes.size} 种景图 · 合计 $sceneTotal 枚",
-                        fontSize = 12.sp,
-                        fontWeight = if (scenes.isEmpty()) FontWeight.Normal else FontWeight.SemiBold,
-                        color = if (scenes.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant
-                        else MaterialTheme.colorScheme.primary,
-                    )
-                    scenes.forEach { scene ->
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("${scene.qty} 枚 · ${scene.name}", fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            OutlinedTextField(
-                                value = cardMap[scene.name].orEmpty(),
-                                onValueChange = { updateCard(scene.name, it) },
-                                label = { Text("对应的戳卡名称") },
-                                placeholder = { Text("如：日戳 / 风景戳 / 纪念戳") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier.fillMaxWidth().alpha(if (jingEditable) 1f else 0.45f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("风景戳/文化日戳", fontWeight = FontWeight.SemiBold)
+                            if (sceneRows.isNotEmpty()) {
+                                Spacer(Modifier.width(8.dp))
+                                Text("${sceneRows.size} 项", fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Text(
+                            if (!jingEditable) "本局无景戳：风景戳/文化日戳已置灰，不可编辑。"
+                            else "逐项填写风景戳/文化日戳名称，并选择对应的戳卡图片。",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (sceneRows.isEmpty()) {
+                            Text(
+                                if (!jingEditable) "本局无景戳，无需填写。"
+                                else "还没有添加风景戳/文化日戳，点击下方「添加」逐项填写。",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        sceneRows.forEachIndexed { index, row ->
+                            SceneRowCard(
+                                index = index,
+                                row = row,
+                                images = images,
+                                enabled = jingEditable,
+                                onNameChange = { value ->
+                                    updateSceneRow(index, row.copy(name = value.take(Scenes.MAX_NAME)))
+                                },
+                                onPick = { pickerIndex = index },
+                                onDelete = {
+                                    sceneRows = sceneRows.filterIndexed { i, _ -> i != index }
+                                    if (pickerIndex == index) pickerIndex = null
+                                },
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { sceneRows = sceneRows + SceneEntry() },
+                            enabled = jingEditable,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("添加一项风景戳/文化日戳")
                         }
                     }
                     Button(onClick = {
                         scope.launch {
-                            val cards = Scenes.mergeCards(jingCardsRaw, jingInfo, cardMap)
-                            val cardsRaw = Scenes.dumpCards(cards)
+                            val validUids = images.mapNotNull { it.uid }.toSet()
+                            val cleanRows = Scenes.normalizeEntries(sceneRows, validUids)
+                            val info = Scenes.entriesInfo(cleanRows)
+                            val cardsRaw = Scenes.dumpEntries(cleanRows)
                             withContext(Dispatchers.IO) {
-                                repo.savePostmark(officeId, statusRi, statusJing, note, jingInfo, cardsRaw)
+                                repo.savePostmark(officeId, statusRi, statusJing, note, info, cardsRaw)
                             }
-                            jingCardsRaw = cardsRaw
+                            sceneRows = cleanRows
+                            sceneLoadedOfficeId = officeId
                             reloadKey++
                             onChanged()
                             snackbar.showSnackbar("跑戳记录已保存")
@@ -600,6 +652,85 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
             dismissButton = { TextButton(onClick = { renameImageId = null }) { Text("取消") } },
         )
     }
+    pickerIndex?.let { index ->
+        val entry = sceneRows.getOrNull(index)
+        AlertDialog(
+            onDismissRequest = { pickerIndex = null },
+            title = { Text("选择对应的戳卡图片") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (!entry?.name.isNullOrBlank()) "为「${entry?.name.orEmpty()}」选择对应的戳卡图片"
+                        else "为第 ${index + 1} 项选择对应的戳卡图片",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (images.isEmpty()) {
+                        Text("还没有戳卡图片，请先在页面下方「戳记图片」中上传或拍照后再选择。", fontSize = 13.sp)
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            itemsIndexed(images, key = { _, image -> image.id }) { imgIndex, image ->
+                                val selected = !image.uid.isNullOrBlank() && entry?.imageUid == image.uid
+                                Surface(
+                                    onClick = {
+                                        if (entry != null) {
+                                            updateSceneRow(index, entry.copy(imageUid = image.uid.orEmpty()))
+                                        }
+                                        pickerIndex = null
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        val bitmap = rememberImage(image.bytes, 120)
+                                        if (bitmap != null) {
+                                            Image(
+                                                bitmap, contentDescription = null,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)),
+                                            )
+                                        } else {
+                                            Box(
+                                                Modifier.size(48.dp).clip(RoundedCornerShape(8.dp))
+                                                    .background(MaterialTheme.colorScheme.surface)
+                                            )
+                                        }
+                                        Text(
+                                            "#${imgIndex + 1} ${Scenes.imageLabel(image)}",
+                                            fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (selected) {
+                                            Icon(Icons.Outlined.Check, contentDescription = "当前已选",
+                                                tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!entry?.imageUid.isNullOrBlank()) {
+                        TextButton(onClick = {
+                            if (entry != null) updateSceneRow(index, entry.copy(imageUid = ""))
+                            pickerIndex = null
+                        }) { Text("不关联图片（清除选择）") }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { pickerIndex = null }) { Text("关闭") } },
+        )
+    }
     viewer?.let { (bytes, caption) ->
         FullImageDialog(rememberImage(bytes, 2200), caption, { viewer = null })
     }
@@ -635,5 +766,111 @@ fun OfficeDetailScreen(repo: Repository, officeId: Long, onBack: () -> Unit, onC
             diffs = null
             saveInfo()
         }, onDismiss = { diffs = null })
+    }
+}
+
+@Composable
+private fun SceneRowCard(
+    index: Int,
+    row: SceneEntry,
+    images: List<ImageRecord>,
+    enabled: Boolean,
+    onNameChange: (String) -> Unit,
+    onPick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val linkedIndex = images.indexOfFirst { !row.imageUid.isBlank() && it.uid == row.imageUid }
+    val linked = images.getOrNull(linkedIndex)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "${index + 1}、",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    modifier = Modifier.widthIn(min = 24.dp),
+                )
+                OutlinedTextField(
+                    value = row.name,
+                    onValueChange = onNameChange,
+                    enabled = enabled,
+                    singleLine = true,
+                    placeholder = { Text("风景戳/文化日戳名称", fontSize = 13.sp) },
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDelete, enabled = enabled) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "删除第${index + 1}项",
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onPick,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (linked != null) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outlineVariant,
+                ),
+            ) {
+                if (linked != null) {
+                    val bitmap = rememberImage(linked.bytes, 120)
+                    if (bitmap != null) {
+                        Image(
+                            bitmap, contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(34.dp).clip(RoundedCornerShape(6.dp)),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        "#${linkedIndex + 1} ${Scenes.imageLabel(linked)}",
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (row.imageUid.isNotBlank()) "戳卡图片已删除，点击重新选择"
+                        else "选择对应的戳卡图片",
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Start,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            if (row.legacy.isNotBlank() && linked == null) {
+                Text(
+                    "旧版戳卡名：${row.legacy} · 请选择对应的戳卡图片",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (row.qty > 1) {
+                Text(
+                    "旧版记录：${row.qty} 枚",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
