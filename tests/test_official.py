@@ -285,4 +285,4 @@ def test_build_jobs():
     jobs = official.build_jobs(["江西省", "浙江省", "江西省"])
     assert [j["province"] for j in jobs] == ["江西省", "浙江省"]
     all_jobs = official.build_jobs(include_all=True)
-    assert len(all_jobs) == 34 and all(j["city"] == "" for j in all_jobs)
+    assert len(all_jobs) == 31 and all(j["city"] == "" for j in all_jobs)

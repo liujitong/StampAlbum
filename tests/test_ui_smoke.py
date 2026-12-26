@@ -24,7 +24,7 @@ def qapp():
 def window(qapp, seeded_db, tmp_path):
     from app.ui.main_window import MainWindow
     settings = dict(load_settings(), theme="light", font_scale=100, lan_port=18876,
-                    db_path=seeded_db, window_geometry="")
+                    db_path=seeded_db, window_geometry="", auto_fill_enabled=False)
     win = MainWindow(seeded_db, settings)
     win.ctx.backups_dir = tmp_path / "backups"
     win.resize(1280, 820)
@@ -238,7 +238,7 @@ def test_update_page_tree_selection_and_schedule(window, qapp):
     window.navigate("update")
     page = window.pages["update"]
     qapp.processEvents()
-    assert page.tree.topLevelItemCount() >= 34
+    assert page.tree.topLevelItemCount() == 31
     page._clear_all()
     assert page.collect_jobs() == []
     page._select_imported()

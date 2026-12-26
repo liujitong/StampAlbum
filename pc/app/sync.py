@@ -29,7 +29,7 @@ from typing import Callable, Optional
 
 from . import backup as backup_mod
 from .config import APP_VERSION, SYNC_FORMAT_VERSION
-from . import schedule
+from . import regions, schedule
 from .db import connect, device_id, device_name, get_meta, utc_now
 
 FORMAT = "stamp-album-sync"
@@ -330,6 +330,9 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
             images = _read_jsonl(zf, "data/images.jsonl")
 
             for item in offices:
+                if not item.get("deleted_at") and regions.is_excluded_province(item.get("province")):
+                    report["offices"]["skipped"] += 1
+                    continue
                 uid = item.get("uid") or ""
                 if not uid:
                     key = (item.get("province"), item.get("city"), item.get("county"), item.get("sitename"))

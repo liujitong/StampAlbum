@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import threading
+import time
 from typing import Callable, Optional
 
 from . import official
@@ -21,6 +22,8 @@ class UpdateController:
         self._stop_event: Optional[threading.Event] = None
         self._thread: Optional[threading.Thread] = None
         self._listeners: list[Callable[[dict], None]] = []
+        self._auto_fill_last_attempt = 0.0
+        self._auto_fill_reason = ""
         self._load_last()
 
     # ------------------------------------------------------------ 状态
@@ -76,7 +79,8 @@ class UpdateController:
 
     # ------------------------------------------------------------ 启动/停止
     def start(self, jobs: list[dict], mode: str = "smart", concurrency: int = 4,
-              dry_run: bool = False) -> bool:
+              dry_run: bool = False, auto_fill: bool = False,
+              auto_fill_reason: str = "") -> bool:
         if self.running:
             return False
         if not jobs:
@@ -95,6 +99,7 @@ class UpdateController:
                 result = official.run_update_job(
                     self.db_path, jobs=jobs, mode=mode, concurrency=concurrency,
                     dry_run=dry_run, stop_event=stop_event, on_change=on_change,
+                    auto_fill=auto_fill, auto_fill_reason=auto_fill_reason,
                 )
             except Exception:  # noqa: BLE001
                 log.exception("官网更新后台线程异常")
@@ -121,12 +126,14 @@ class UpdateController:
         with self._lock:
             self._state = {
                 "id": "", "status": "starting", "mode": mode, "mode_name": official.MODE_NAMES.get(mode, mode),
-                "dry_run": bool(dry_run), "concurrency": int(concurrency), "started_at": "",
+                "dry_run": bool(dry_run), "auto_fill": bool(auto_fill), "auto_fill_reason": auto_fill_reason,
+                "concurrency": int(concurrency), "started_at": "",
                 "total_jobs": len(jobs), "done_jobs": 0, "current": "", "fetched": 0, "added": 0,
                 "updated": 0, "unchanged": 0, "missing": 0, "failed": 0, "results": [], "logs": [],
                 "errors": [],
             }
-        log.info("启动官网更新：jobs=%s mode=%s concurrency=%s dry_run=%s", len(jobs), mode, concurrency, dry_run)
+        log.info("启动官网更新：jobs=%s mode=%s concurrency=%s dry_run=%s auto_fill=%s",
+                 len(jobs), mode, concurrency, dry_run, auto_fill)
         self._thread = threading.Thread(target=target, daemon=True, name="official-update")
         self._thread.start()
         return True
@@ -140,6 +147,33 @@ class UpdateController:
             self._thread.join(timeout)
 
     # ------------------------------------------------------------ 调度
+    def maybe_run_auto_fill(self, settings: dict) -> bool:
+        """全新数据库或省份不完整时，后台按“仅新增”自动补齐全国 31 省网点记录。"""
+        if self.running:
+            return False
+        if not bool(settings.get("auto_fill_enabled", True)):
+            return False
+        now = time.time()
+        if now - self._auto_fill_last_attempt < 600:
+            return False
+        conn = connect(self.db_path)
+        try:
+            needed, reason = official.needs_national_fill(conn)
+        finally:
+            conn.close()
+        if not needed:
+            return False
+        jobs = official.build_jobs(include_all=True)
+        if not jobs:
+            return False
+        self._auto_fill_last_attempt = now
+        self._auto_fill_reason = reason
+        log.info("触发全国网点自动补齐：%s，省份任务 %s 个", reason, len(jobs))
+        return self.start(
+            jobs, mode="add", concurrency=int(settings.get("update_concurrency", 4) or 4),
+            dry_run=False, auto_fill=True, auto_fill_reason=reason,
+        )
+
     def maybe_run_scheduled(self, settings: dict, jobs: Optional[list[dict]] = None,
                             now=None) -> bool:
         """检查月度计划是否到期；到期则在后台启动，并记录本月已执行。"""

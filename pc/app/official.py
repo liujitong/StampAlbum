@@ -36,6 +36,7 @@ HEADERS = {
 }
 MISSING_MARK = "（疑似撤销）"
 MAX_PAGES = 400
+NATIONAL_FILL_META = "national_fill_v1"
 
 # 官网字段 -> 数据库列
 OFFICIAL_COLUMNS = {
@@ -144,6 +145,10 @@ def fetch_region_result(province: str, cities: str = "", county: str = "", siten
                         retries: int = 3, timeout: float = 15.0, backoff: float = 0.5) -> RegionFetch:
     session = session or requests.Session()
     result = RegionFetch()
+    if regions.is_excluded_province(province):
+        if log:
+            log("  港澳台不属于中国邮政网点范围，已跳过")
+        return result
     page = 1
     total: Optional[int] = None
     while True:
@@ -240,7 +245,11 @@ def apply_items_to_db(db_path: str, items: list[dict], mode: str = "smart", dry_
                       scope_province: str = "", scope_city: str = "", scope_county: str = "") -> dict:
     """把一次抓取结果写入数据库（单事务），返回新增/更新/未变/缺失统计。"""
     stats = {"total": len(items), "added": 0, "updated": 0, "unchanged": 0, "missing": 0}
-    if not items or mode not in MODE_NAMES:
+    if regions.is_excluded_province(scope_province) or not items or mode not in MODE_NAMES:
+        return stats
+    items = [item for item in items if not regions.is_excluded_province(item.get("province"))]
+    stats["total"] = len(items)
+    if not items:
         return stats
     conn = connect(db_path)
     now = utc_now()
@@ -394,11 +403,13 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
                    dry_run: bool = False, stop_event: Optional[threading.Event] = None,
                    on_change: Optional[Callable[[dict], None]] = None,
                    persist: bool = True, min_interval: float = 0.08,
-                   initial_state: Optional[dict] = None) -> dict:
+                   initial_state: Optional[dict] = None, auto_fill: bool = False,
+                   auto_fill_reason: str = "") -> dict:
     """执行一批官网更新任务。
 
     jobs: [{"province": "江西省", "city": "", "county": ""}, ...]
     网络请求在线程池内并发；每个任务完成抓取后在数据库写锁内应用（单事务）。
+    auto_fill=True 表示这是“全国完整补齐”后台任务：全部任务成功且每个省份都有数据时写入完成标记。
     """
     stop_event = stop_event or threading.Event()
     started = time.time()
@@ -409,6 +420,8 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
         "mode": mode,
         "mode_name": MODE_NAMES.get(mode, mode),
         "dry_run": bool(dry_run),
+        "auto_fill": bool(auto_fill),
+        "auto_fill_reason": auto_fill_reason,
         "concurrency": int(concurrency),
         "started_at": utc_now(),
         "finished_at": "",
@@ -460,6 +473,9 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
         except Exception:  # noqa: BLE001
             log.exception("官网更新状态持久化失败")
 
+    if auto_fill:
+        detail = f"（判定：{auto_fill_reason}）" if auto_fill_reason else ""
+        log_line(f"检测到全新数据库或省份数据不完整{detail}，自动补齐全国 {len(regions.province_names())} 个省份网点（仅新增，不覆盖已有记录）")
     log_line(f"更新任务开始：{len(jobs)} 个区域 · {state['mode_name']} · 并发 {concurrency}"
              + (" · 试运行" if dry_run else ""))
     persist_state()
@@ -561,6 +577,15 @@ def run_update_job(db_path: str, jobs: list[dict], mode: str = "smart", concurre
             try:
                 conn = connect(db_path)
                 try:
+                    results = final_snap.get("results") or []
+                    all_ok = (
+                        auto_fill and not dry_run and final_snap.get("status") == "done"
+                        and int(final_snap.get("failed") or 0) == 0
+                        and len(results) == len(jobs) and bool(results)
+                        and all(r.get("status") == "done" and int(r.get("total") or 0) > 0 for r in results)
+                    )
+                    if all_ok:
+                        set_meta(conn, NATIONAL_FILL_META, utc_now())
                     _persist_state(conn, final_snap)
                     _append_history(conn, {
                         "id": final_snap["id"], "at": final_snap["started_at"], "mode": final_snap["mode"],
@@ -610,12 +635,49 @@ def schedule_status(settings: dict, last_auto_date: str = "", now: Optional[date
 
 
 def build_jobs(scope_provinces: Optional[list[str]] = None, include_all: bool = False) -> list[dict]:
-    """按省份生成任务；scope_provinces 为空时使用全国省份列表。"""
+    """按省份生成任务；scope_provinces 为空时使用全国省份列表（自动剔除港澳台）。"""
     if not include_all and scope_provinces:
-        provinces = list(dict.fromkeys(p for p in scope_provinces if p))
+        provinces = list(dict.fromkeys(
+            p for p in scope_provinces if p and not regions.is_excluded_province(p)
+        ))
     else:
         provinces = regions.province_names()
     return [{"province": province, "city": "", "county": ""} for province in provinces]
+
+
+def coverage_missing_provinces(conn) -> list[str]:
+    """返回中国邮政 31 个省级行政区中当前没有任何有效网点的省份。"""
+    rows = conn.execute(
+        'SELECT DISTINCT "Province" FROM "PostOfficeInformation" '
+        'WHERE "DeletedAt" IS NULL AND "Province" IS NOT NULL AND "Province" != ""'
+    ).fetchall()
+    present = {
+        str(row[0] or "").strip() for row in rows
+        if row[0] and not regions.is_excluded_province(row[0])
+    }
+    return [name for name in regions.province_names() if name not in present]
+
+
+def needs_national_fill(conn) -> tuple[bool, str]:
+    """判断数据库是否需要在后台自动补齐全国 31 省网点记录。
+
+    触发条件：
+    - 全新数据库 / 当前没有任何有效网点；
+    - 任一省份尚无有效网点记录；
+    - 旧版本升级后首次启用全国完整性补齐（尚无完成标记）。
+    """
+    total = conn.execute(
+        'SELECT COUNT(*) FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL'
+    ).fetchone()[0]
+    if not total:
+        return True, "全新数据库"
+    missing = coverage_missing_provinces(conn)
+    if missing:
+        preview = "、".join(missing[:5]) + ("…" if len(missing) > 5 else "")
+        return True, f"缺少 {len(missing)} 个省份（{preview}）"
+    if not get_meta(conn, NATIONAL_FILL_META):
+        return True, "首次升级后校验全国网点完整性"
+    return False, ""
 
 
 def import_regions(db_path: str, regions: list[tuple[str, str, str]],

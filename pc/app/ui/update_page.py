@@ -467,15 +467,25 @@ class UpdatePage(QWidget):
         self.progress_bar.setValue(int(done_jobs / total_jobs * 100) if total_jobs else 0)
         if running:
             current = state.get("current") or ""
+            prefix = "自动补齐全国网点 · " if state.get("auto_fill") else ""
             self.current_label.setText(
-                f"正在更新 {done_jobs + 1 if done_jobs < total_jobs else total_jobs}/{total_jobs} · {current}"
+                f"{prefix}正在更新 {done_jobs + 1 if done_jobs < total_jobs else total_jobs}/{total_jobs} · {current}"
                 + (" · 试运行" if state.get("dry_run") else ""))
         elif status == "done":
+            title = "全国网点补齐完成"
+            retry_note = ""
+            if state.get("auto_fill") and int(state.get("failed") or 0) > 0:
+                title = "全国网点补齐结束"
+                retry_note = "；存在失败区域，下次启动或 10 分钟后会自动重试"
+            elif not state.get("auto_fill"):
+                title = "更新完成"
             self.current_label.setText(
-                f"更新完成，用时 {state.get('elapsed', '—')} 秒。" + ("（试运行，未写入数据库）" if state.get("dry_run") else ""))
+                f"{title}，用时 {state.get('elapsed', '—')} 秒。" + retry_note
+                + ("（试运行，未写入数据库）" if state.get("dry_run") else ""))
         elif status == "failed":
             errors = state.get("errors") or []
-            self.current_label.setText(f"更新结束，但有 {state.get('failed', 0)} 个区域失败" + (f"：{errors[0]}" if errors else ""))
+            retry_note = "；全国补齐将在下次启动自动重试" if state.get("auto_fill") else ""
+            self.current_label.setText(f"更新结束，但有 {state.get('failed', 0)} 个区域失败{retry_note}" + (f"：{errors[0]}" if errors else ""))
         elif status == "stopped":
             self.current_label.setText("任务已停止，已完成的部分已保存。")
         elif status == "interrupted":
@@ -513,6 +523,8 @@ class UpdatePage(QWidget):
                 "updated": int(state.get("updated") or 0),
                 "missing": int(state.get("missing") or 0),
                 "dry_run": bool(state.get("dry_run")),
+                "auto_fill": bool(state.get("auto_fill")),
+                "failed": int(state.get("failed") or 0),
             }
             QTimer.singleShot(0, self._finish_update_ui)
         self._was_running = running
@@ -532,8 +544,14 @@ class UpdatePage(QWidget):
             log.exception("刷新更新历史失败")
         if pending.get("status") == "done":
             try:
+                if pending.get("auto_fill") and pending.get("failed", 0) > 0:
+                    toast_title = "全国网点补齐结束（部分失败，将自动重试）"
+                elif pending.get("auto_fill"):
+                    toast_title = "全国网点补齐完成"
+                else:
+                    toast_title = "官网更新完成"
                 widgets.toast(
-                    self, "success", "官网更新完成",
+                    self, "success", toast_title,
                     f"新增 {pending.get('added', 0)} · 更新 {pending.get('updated', 0)} · "
                     f"疑似撤销 {pending.get('missing', 0)}",
                 )

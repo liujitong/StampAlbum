@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "邮戳集邮册"
-APP_VERSION = "3.2.4"
+APP_VERSION = "3.2.5"
 SYNC_FORMAT_VERSION = 2
 
 
@@ -97,6 +97,7 @@ DEFAULT_SETTINGS = {
     "app_auto_check": True,
     "update_concurrency": 4,
     "update_mode": "smart",
+    "auto_fill_enabled": True,
     "auto_update_enabled": False,
     "auto_update_day": 1,
     "auto_update_hour": 3,

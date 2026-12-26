@@ -46,11 +46,14 @@ data class UpdateState(
     val finishedAt: String = "",
     val logs: List<String> = emptyList(),
     val results: List<UpdateJobResult> = emptyList(),
+    val autoFill: Boolean = false,
+    val autoFillReason: String = "",
 ) {
     val progress: Float get() = if (totalJobs <= 0) 0f else doneJobs.toFloat() / totalJobs
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("status", status); put("mode", mode); put("dry_run", dryRun)
+        put("auto_fill", autoFill); put("auto_fill_reason", autoFillReason)
         put("concurrency", concurrency); put("total_jobs", totalJobs); put("done_jobs", doneJobs)
         put("fetched", fetched); put("added", added); put("updated", updated)
         put("unchanged", unchanged); put("missing", missing); put("failed", failed)
@@ -88,6 +91,7 @@ data class UpdateState(
                 missing = o.optInt("missing"), failed = o.optInt("failed"),
                 startedAt = o.optString("started_at"), finishedAt = o.optString("finished_at"),
                 logs = logs, results = results,
+                autoFill = o.optBoolean("auto_fill"), autoFillReason = o.optString("auto_fill_reason"),
             )
         }
     }
@@ -103,11 +107,13 @@ object UpdateManager {
     private const val META_STATE = "update_job"
     private const val META_HISTORY = "update_history"
     private const val META_LAST_SCHEDULED = "auto_update_last"
+    private const val META_NATIONAL_FILL = CoveragePolicy.META_NATIONAL_FILL
 
     private val lock = Any()
     @Volatile private var state = UpdateState()
     @Volatile private var stopRequested = false
     @Volatile private var listener: (() -> Unit)? = null
+    @Volatile private var lastAutoFillAttemptMs = 0L
     private var worker: Thread? = null
 
     fun state(): UpdateState = state
@@ -178,16 +184,24 @@ object UpdateManager {
     fun start(
         context: Context, repo: Repository, jobs: List<UpdateJob>, mode: String = "smart",
         concurrency: Int = 4, dryRun: Boolean = false, onChange: (() -> Unit)? = null,
+        autoFill: Boolean = false, autoFillReason: String = "",
     ): Boolean {
         synchronized(lock) {
             if (state.status == "running") return false
             if (jobs.isEmpty()) return false
             listener = onChange
             stopRequested = false
+            val initialLogs = mutableListOf<String>()
+            if (autoFill) {
+                val detail = if (autoFillReason.isNotBlank()) "（判定：$autoFillReason）" else ""
+                initialLogs.add("检测到全新数据库或省份数据不完整$detail，自动补齐全国网点（仅新增，不覆盖已有记录）")
+            }
+            initialLogs.add("开始更新：${jobs.size} 个任务，模式 $mode，并发 $concurrency${if (dryRun) "（试运行）" else ""}")
             val initial = UpdateState(
                 id = StampDb.uuid().take(12), status = "running", mode = mode, dryRun = dryRun,
                 concurrency = concurrency.coerceIn(1, 8), totalJobs = jobs.size,
-                startedAt = StampDb.nowIso(), logs = listOf("开始更新：${jobs.size} 个任务，模式 $mode，并发 $concurrency${if (dryRun) "（试运行）" else ""}"),
+                startedAt = StampDb.nowIso(), logs = initialLogs,
+                autoFill = autoFill, autoFillReason = autoFillReason,
             )
             state = initial
             runCatching { persist(repo, initial) }
@@ -244,17 +258,22 @@ object UpdateManager {
                 }
                 val regionLine = "[${job.label}] 抓取 ${fetch.items.size} 条" +
                     if (fetch.ok) "" else "（失败：${fetch.error}）"
+                var applyError = ""
                 val stats = if (fetch.ok && fetch.items.isNotEmpty()) {
                     try {
                         OfficialApi.applyItems(repo.sqlite(), fetch.items, initial.mode, initial.dryRun,
                             job.province, job.city, job.county)
                     } catch (e: Exception) {
+                        applyError = e.message ?: e.javaClass.simpleName
                         OfficialApi.ApplyStats()
                     }
                 } else OfficialApi.ApplyStats()
-                val ok = fetch.ok
+                val ok = fetch.ok && applyError.isBlank()
+                val errorText = if (!fetch.ok) fetch.error else applyError
                 val result = UpdateJobResult(job.label, ok, fetch.items.size, stats.added, stats.updated,
-                    stats.unchanged, stats.missing, fetch.error)
+                    stats.unchanged, stats.missing, errorText)
+                val missingNote = if (stats.missing > 0) " / 疑似撤销 ${stats.missing}" else ""
+                val applyNote = if (applyError.isNotBlank()) " / 写库失败：$applyError" else ""
                 current = current.copy(
                     doneJobs = current.doneJobs + 1,
                     fetched = current.fetched + fetch.items.size,
@@ -263,18 +282,28 @@ object UpdateManager {
                     unchanged = current.unchanged + stats.unchanged,
                     missing = current.missing + stats.missing,
                     failed = current.failed + if (ok) 0 else 1,
-                    logs = (current.logs + jobLogs + "$regionLine → 新增 ${stats.added} / 更新 ${stats.updated} / 未变 ${stats.unchanged}" +
-                        if (stats.missing > 0) " / 疑似撤销 ${stats.missing}" else "").takeLast(400),
+                    logs = (current.logs + jobLogs + "$regionLine → 新增 ${stats.added} / 更新 ${stats.updated} / 未变 ${stats.unchanged}$missingNote$applyNote").takeLast(400),
                     results = current.results + result,
                 )
                 publish(repo, current)
             }
             val stopped = stopRequested
-            val finalState = current.copy(
+            var finalState = current.copy(
                 status = if (stopped) "stopped" else "done",
                 finishedAt = StampDb.nowIso(),
                 logs = current.logs + if (stopped) "已停止。" else "全部任务完成：新增 ${current.added}，更新 ${current.updated}，疑似撤销 ${current.missing}，失败 ${current.failed}",
             )
+            val fillComplete = initial.autoFill && !initial.dryRun && !stopped && finalState.failed == 0 &&
+                jobs.isNotEmpty() && finalState.results.size == jobs.size &&
+                finalState.results.all { it.ok && it.fetched > 0 }
+            if (fillComplete) {
+                val marked = runCatching { putMeta(repo, META_NATIONAL_FILL, StampDb.nowIso()) }.isSuccess
+                if (marked) {
+                    finalState = finalState.copy(
+                        logs = (finalState.logs + "全国网点补齐完成，已记录完成标记。").takeLast(400)
+                    )
+                }
+            }
             publish(repo, finalState, history = true)
             if (!initial.dryRun) {
                 runCatching {
@@ -311,6 +340,30 @@ object UpdateManager {
         } else thisCandidate
         val text = next?.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) ?: "未启用"
         return ScheduleStatus(enabled, due, executed, next, text)
+    }
+
+    /** 全新数据库或省份数据不完整时，后台按“仅新增”自动补齐全国 31 省网点记录。 */
+    fun maybeRunAutoFill(
+        context: Context, repo: Repository, concurrency: Int = 4, onChange: (() -> Unit)? = null,
+    ): Boolean {
+        synchronized(lock) { if (state.status == "running") return false }
+        val prefs = context.getSharedPreferences("stampalbum", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("auto_fill_enabled", true)) return false
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastAutoFillAttemptMs < 600_000L) return false
+        val expected = Regions.provinces(context.applicationContext).map { it.name }
+        if (expected.isEmpty()) return false
+        val active = repo.provinces().toSet()
+        val total = repo.countOffices("", "", "", "")
+        val hasMarker = getMeta(repo, META_NATIONAL_FILL).isNotBlank()
+        val (needed, reason) = CoveragePolicy.shouldAutoFill(expected, active, total, hasMarker)
+        if (!needed) return false
+        lastAutoFillAttemptMs = nowMs
+        val jobs = expected.map { UpdateJob(it) }
+        return start(
+            context, repo, jobs, mode = "add", concurrency = concurrency,
+            dryRun = false, onChange = onChange, autoFill = true, autoFillReason = reason,
+        )
     }
 
     /** 应用在前台/启动时调用：如本月已到期且今天未执行，则后台启动更新。返回是否已启动。 */

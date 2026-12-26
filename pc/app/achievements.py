@@ -268,7 +268,7 @@ SPECS = [
     ("province10", "exploration", 2, "十省足迹", "点亮 10 个省级行政区", "province_lit", 10, "省", "🧭", False),
     ("province20", "exploration", 3, "二十省", "点亮 20 个省级行政区", "province_lit", 20, "省", "🗺️", False),
     ("province30", "exploration", 4, "三十省", "点亮 30 个省级行政区", "province_lit", 30, "省", "🌏", False),
-    ("province34", "exploration", 5, "走遍神州", "点亮全部 34 个省级行政区", "province_lit", 34, "省", "🇨🇳", False),
+    ("province31", "exploration", 5, "走遍神州", "点亮中国大陆全部 31 个省级行政区", "province_lit", 31, "省", "🇨🇳", False),
     ("city5", "exploration", 1, "五城印记", "在 5 个城市盖过戳", "cities", 5, "城", "🏙️", False),
     ("city20", "exploration", 2, "二十城", "在 20 个城市盖过戳", "cities", 20, "城", "🌆", False),
     ("city50", "exploration", 3, "五十城", "在 50 个城市盖过戳", "cities", 50, "城", "🌃", False),

@@ -63,7 +63,7 @@ object AchievementEngine {
         Spec("province10", "exploration", 2, "十省足迹", "点亮 10 个省级行政区", "province_lit", 10.0, "省", "🧭", false),
         Spec("province20", "exploration", 3, "二十省", "点亮 20 个省级行政区", "province_lit", 20.0, "省", "🗺️", false),
         Spec("province30", "exploration", 4, "三十省", "点亮 30 个省级行政区", "province_lit", 30.0, "省", "🌏", false),
-        Spec("province34", "exploration", 5, "走遍神州", "点亮全部 34 个省级行政区", "province_lit", 34.0, "省", "🇨🇳", false),
+        Spec("province31", "exploration", 5, "走遍神州", "点亮中国大陆全部 31 个省级行政区", "province_lit", 31.0, "省", "🇨🇳", false),
         Spec("city5", "exploration", 1, "五城印记", "在 5 个城市盖过戳", "cities", 5.0, "城", "🏙️", false),
         Spec("city20", "exploration", 2, "二十城", "在 20 个城市盖过戳", "cities", 20.0, "城", "🌆", false),
         Spec("city50", "exploration", 3, "五十城", "在 50 个城市盖过戳", "cities", 50.0, "城", "🌃", false),

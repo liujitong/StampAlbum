@@ -8,6 +8,7 @@
 - v3：收藏标记 Favorite、本地同步/更新日志表 SyncLog
 - v4：周一至周日营业标记（OpenMon..OpenSun）、官网营业时间 OpenHours、
       景图戳卡命名 JingCards、图片自定义名称 Image.Name（不再新增地图坐标列）
+- v5：剔除港澳台旧库残留（软删除保留同步墓碑，并清理关联景戳/戳图大字段）
 """
 from __future__ import annotations
 
@@ -19,9 +20,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import schedule
+from . import regions, schedule
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS "PostOfficeInformation" (
@@ -201,6 +202,35 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def purge_excluded_provinces(conn: sqlite3.Connection, now: Optional[str] = None) -> int:
+    """软删除港澳台网点（保留同步墓碑），并清理关联景戳/戳图大字段。返回移除的网点数。"""
+    stamp = now or utc_now()
+    rows = conn.execute(
+        'SELECT "ID", "Province" FROM "PostOfficeInformation" '
+        'WHERE ("DeletedAt" IS NULL OR "DeletedAt" = "")'
+    ).fetchall()
+    ids = [int(row["ID"]) for row in rows if regions.is_excluded_province(row["Province"])]
+    if not ids:
+        return 0
+    for office_id in ids:
+        conn.execute(
+            'UPDATE "PostOfficeInformation" SET "DeletedAt" = ?, "UpdatedAt" = ? '
+            'WHERE "ID" = ? AND ("DeletedAt" IS NULL OR "DeletedAt" = "")',
+            (stamp, stamp, office_id),
+        )
+        conn.execute(
+            'UPDATE "Postmark" SET "DeletedAt" = ?, "UpdatedAt" = ? '
+            'WHERE "PostOfficeID" = ? AND ("DeletedAt" IS NULL OR "DeletedAt" = "")',
+            (stamp, stamp, office_id),
+        )
+        conn.execute(
+            'UPDATE "Image" SET "DeletedAt" = ?, "UpdatedAt" = ?, "img" = NULL '
+            'WHERE "PostOfficeID" = ? AND ("DeletedAt" IS NULL OR "DeletedAt" = "")',
+            (stamp, stamp, office_id),
+        )
+    return len(ids)
+
+
 def quick_check(conn: sqlite3.Connection) -> tuple[bool, str]:
     try:
         row = conn.execute("PRAGMA quick_check").fetchone()
@@ -216,7 +246,7 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect(db_path)
     report = {"offices": 0, "postmarks": 0, "images": 0, "hashed": 0,
-              "schedules": 0, "schema_before": 0,
+              "schedules": 0, "schema_before": 0, "excluded_removed": 0,
               "orphan_postmarks": 0, "orphan_images": 0, "wal": False}
     try:
         try:
@@ -358,6 +388,10 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
                 conn.commit()
         except sqlite3.Error:
             pass
+
+        # 3.6) 港澳台不属于中国邮政网点范围：软删除旧库残留并保留同步墓碑
+        report["excluded_removed"] = purge_excluded_provinces(conn, now)
+        conn.commit()
 
         # 4) 索引（唯一索引若因历史重复失败，则保留普通索引，避免阻断启动）
         for statement in INDEX_SQL:

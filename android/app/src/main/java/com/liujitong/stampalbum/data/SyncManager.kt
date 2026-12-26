@@ -200,7 +200,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "3.2.4")
+                put("app_version", "3.2.5")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")
@@ -330,6 +330,10 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 val officeMap = localOffices.mapValues { it.value.id }.toMutableMap()
 
                 offices.forEach { item ->
+                    if (item.text("deleted_at").isNullOrBlank() && Regions.isExcludedProvince(item.text("province"))) {
+                        report.offices.skipped++
+                        return@forEach
+                    }
                     var uid = item.text("uid") ?: ""
                     if (uid.isBlank()) {
                         val key = listOf(item.text("province"), item.text("city"), item.text("county"), item.text("sitename")).joinToString("|")

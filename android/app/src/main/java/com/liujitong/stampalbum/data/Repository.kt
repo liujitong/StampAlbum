@@ -88,15 +88,19 @@ class Repository(private val helper: StampDb) {
 
     fun provinces(): List<String> = queryStrings(
         "SELECT DISTINCT Province FROM PostOfficeInformation WHERE DeletedAt IS NULL AND Province IS NOT NULL AND Province != '' ORDER BY Province"
-    )
+    ).filter { !Regions.isExcludedProvince(it) }
 
-    fun cities(province: String): List<String> = queryStrings(
-        "SELECT DISTINCT City FROM PostOfficeInformation WHERE DeletedAt IS NULL AND City IS NOT NULL AND City != ''" +
-            (if (province.isNotBlank()) " AND Province=?" else "") + " ORDER BY City",
-        if (province.isNotBlank()) arrayOf(province) else emptyArray()
-    )
+    fun cities(province: String): List<String> {
+        if (Regions.isExcludedProvince(province)) return emptyList()
+        return queryStrings(
+            "SELECT DISTINCT City FROM PostOfficeInformation WHERE DeletedAt IS NULL AND City IS NOT NULL AND City != ''" +
+                (if (province.isNotBlank()) " AND Province=?" else "") + " ORDER BY City",
+            if (province.isNotBlank()) arrayOf(province) else emptyArray()
+        )
+    }
 
     fun counties(province: String, city: String): List<String> {
+        if (Regions.isExcludedProvince(province)) return emptyList()
         val sql = StringBuilder(
             "SELECT DISTINCT County FROM PostOfficeInformation WHERE DeletedAt IS NULL AND County IS NOT NULL AND County != ''"
         )

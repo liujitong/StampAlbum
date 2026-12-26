@@ -9,6 +9,21 @@ data class RegionProvince(val name: String, val cities: List<RegionCity>)
 
 object Regions {
     @Volatile private var cached: List<RegionProvince>? = null
+    private val excludedKeys = setOf("台湾", "香港", "澳门")
+
+    /** 港澳台（含简称/全称）不属于中国邮政网点范围。 */
+    fun isExcludedProvince(name: String?): Boolean {
+        val text = name?.replace(Regex("\\s+"), "")?.trim().orEmpty()
+        if (text.isEmpty()) return false
+        var key = text
+        for (suffix in listOf("特别行政区", "自治区", "省", "市")) {
+            if (text.endsWith(suffix) && text.length > suffix.length) {
+                key = text.dropLast(suffix.length)
+                break
+            }
+        }
+        return key in excludedKeys
+    }
 
     fun provinces(context: Context): List<RegionProvince> {
         cached?.let { return it }
@@ -22,7 +37,7 @@ object Regions {
             for (i in 0 until arr.length()) {
                 val p = arr.optJSONObject(i) ?: continue
                 val name = p.optString("name").trim()
-                if (name.isBlank()) continue
+                if (name.isBlank() || isExcludedProvince(name)) continue
                 val cities = mutableListOf<RegionCity>()
                 val cityArr = p.optJSONArray("cities")
                 if (cityArr != null) for (j in 0 until cityArr.length()) {

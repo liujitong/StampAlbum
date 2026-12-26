@@ -14,7 +14,8 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
 
     companion object {
         const val DB_NAME = "Post.db"
-        const val VERSION = 4
+        // v5：清理港澳台旧库残留（软删除墓碑），与 PC v3.2.5 对齐
+        const val VERSION = 5
         private val ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
             .withZone(ZoneOffset.UTC)
 
@@ -223,6 +224,33 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
             }
         }
         backfillSchedules(db, now)
+        purgeExcludedProvinces(db, now)
+    }
+
+    /** 港澳台不属于中国邮政网点范围：旧库残留软删除（保留同步墓碑）并清空戳图大字段。 */
+    private fun purgeExcludedProvinces(db: SQLiteDatabase, now: String) {
+        val ids = mutableListOf<Long>()
+        db.rawQuery(
+            "SELECT ID, Province FROM PostOfficeInformation WHERE DeletedAt IS NULL OR DeletedAt=''", null
+        ).use { c ->
+            while (c.moveToNext()) {
+                if (Regions.isExcludedProvince(c.getString(1))) ids.add(c.getLong(0))
+            }
+        }
+        for (id in ids) {
+            db.execSQL(
+                "UPDATE PostOfficeInformation SET DeletedAt=?, UpdatedAt=? WHERE ID=? AND (DeletedAt IS NULL OR DeletedAt='')",
+                arrayOf(now, now, id)
+            )
+            db.execSQL(
+                "UPDATE Postmark SET DeletedAt=?, UpdatedAt=? WHERE PostOfficeID=? AND (DeletedAt IS NULL OR DeletedAt='')",
+                arrayOf(now, now, id)
+            )
+            db.execSQL(
+                "UPDATE Image SET DeletedAt=?, UpdatedAt=?, img=NULL WHERE PostOfficeID=? AND (DeletedAt IS NULL OR DeletedAt='')",
+                arrayOf(now, now, id)
+            )
+        }
     }
 
     /** 旧库把营业日程写在 Time 文本中（如“周一营业；周六不营业”），升级时自动回填 7 天标记或营业时间，保留原文。 */

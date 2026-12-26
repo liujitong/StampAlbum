@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-from . import repo
+from . import regions, repo
 from .config import APP_VERSION
 from . import schedule
 from .db import connect, device_id, device_name, get_meta, set_meta, utc_now
@@ -97,7 +97,11 @@ def data_version(conn) -> str:
 def build_snapshot(conn, include_images: bool = True) -> dict:
     device = get_meta(conn, "device_id") or device_id(conn)
     name = get_meta(conn, "device_name") or device_name()
-    offices = [_office_dict(r) for r in conn.execute('SELECT * FROM "PostOfficeInformation" ORDER BY "ID"').fetchall()]
+    offices = []
+    for row in conn.execute('SELECT * FROM "PostOfficeInformation" ORDER BY "ID"').fetchall():
+        if not row["DeletedAt"] and regions.is_excluded_province(row["Province"]):
+            continue
+        offices.append(_office_dict(row))
     postmarks = [_pm_dict(r) for r in conn.execute('SELECT * FROM "Postmark" ORDER BY "PostOfficeID"').fetchall()]
     images = []
     if include_images:
@@ -184,6 +188,9 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
             if not isinstance(raw, dict):
                 continue
             item = {key: raw.get(key) for key in _OFFICE_FIELDS}
+            if not item.get("deleted_at") and regions.is_excluded_province(item.get("province")):
+                stats["offices"]["skipped"] += 1
+                continue
             for key in ("province", "city", "county", "sitename", "zipcode", "jinrong", "address",
                         "phone", "time", "site_suffix", "open_hours"):
                 item[key] = _sanitize_text(item.get(key), 300)

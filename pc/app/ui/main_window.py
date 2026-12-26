@@ -154,13 +154,25 @@ class MainWindow(FluentWindow):
             pass
 
     def _check_schedule(self) -> None:
+        controller = self.ctx.update_controller
         try:
-            started = self.ctx.update_controller.maybe_run_scheduled(self.ctx.settings)
+            if controller.maybe_run_auto_fill(self.ctx.settings):
+                reason = getattr(controller, "_auto_fill_reason", "")
+                self.ctx.log("update", f"检测到全新数据库或省份不完整（{reason}），已自动开始补齐全国 31 省网点")
+                widgets.toast(
+                    self, "info", "正在后台补齐全国网点",
+                    "已按「仅新增」补齐全国 31 省网点，不覆盖已有记录；可在「官网更新」查看进度",
+                )
+                return
+        except Exception:
+            logging.getLogger(__name__).exception("自动补齐全国网点触发失败")
+        try:
+            started = controller.maybe_run_scheduled(self.ctx.settings)
             if started:
                 self.ctx.log("update", "月度计划自动触发官网数据更新")
                 widgets.toast(self, "info", "月度自动更新已开始", "可在「官网更新」页面查看进度，任务在后台运行")
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("月度计划触发失败")
 
     # ------------------------------------------------------------ 关闭
     def closeEvent(self, event):  # noqa: N802

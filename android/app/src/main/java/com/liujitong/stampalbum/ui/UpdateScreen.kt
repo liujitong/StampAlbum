@@ -168,9 +168,13 @@ fun UpdateScreen(repo: Repository, onBack: () -> Unit, onChanged: () -> Unit, on
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             when (state.status) {
-                                "running" -> "正在更新…"
-                                "done" -> "上次更新完成"
-                                "stopped" -> "上次更新已停止"
+                                "running" -> if (state.autoFill) "正在自动补齐全国网点…" else "正在更新…"
+                                "done" -> when {
+                                    state.autoFill && state.failed > 0 -> "全国网点补齐结束（有失败，将自动重试）"
+                                    state.autoFill -> "全国网点补齐完成"
+                                    else -> "上次更新完成"
+                                }
+                                "stopped" -> if (state.autoFill) "自动补齐已停止" else "上次更新已停止"
                                 "interrupted" -> "上次更新被中断"
                                 else -> "尚未运行"
                             },
@@ -188,6 +192,10 @@ fun UpdateScreen(repo: Repository, onBack: () -> Unit, onChanged: () -> Unit, on
                         Text("开始：${state.startedAt.take(19).replace("T", " ")}" +
                             if (state.finishedAt.isNotBlank()) " · 结束：${state.finishedAt.take(19).replace("T", " ")}" else "",
                             fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (state.autoFill && state.autoFillReason.isNotBlank()) {
+                        Text("自动补齐：${state.autoFillReason}（仅补充缺失网点，不覆盖已有记录）",
+                            fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
@@ -385,7 +393,7 @@ fun UpdateScreen(repo: Repository, onBack: () -> Unit, onChanged: () -> Unit, on
                             }, label = { Text("只更新已导入省份") })
                             FilterChip(selected = scheduleScope == "all", onClick = {
                                 scheduleScope = "all"; persistSchedule()
-                            }, label = { Text("全国 34 省") })
+                            }, label = { Text("全国 31 省") })
                         }
                         Text("下次执行：${status.nextRunText}", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                     }

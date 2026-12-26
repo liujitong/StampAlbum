@@ -441,6 +441,7 @@ object LanClient {
             remoteOffices.forEach { (uid, item) ->
                 val incomingTs = ts(item.optString("updated_at").takeIf { it.isNotBlank() })
                 val deleted = item.optString("deleted_at").takeIf { it.isNotBlank() && !item.isNull("deleted_at") }
+                if (deleted == null && Regions.isExcludedProvince(item.optString("province"))) return@forEach
                 var local = localByUid[uid]
                 if (local == null && uid.isBlank()) return@forEach
                 val values = ContentValues().apply {

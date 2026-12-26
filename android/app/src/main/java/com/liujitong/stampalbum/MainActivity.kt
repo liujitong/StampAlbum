@@ -1,6 +1,7 @@
 package com.liujitong.stampalbum
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -71,18 +72,30 @@ class MainActivity : ComponentActivity() {
                 val sync = remember { SyncManager(db, repo) }
                 var version by remember { mutableIntStateOf(0) }
                 LaunchedEffect(Unit) {
-                    // 恢复被中断的更新状态；安排月度定时；到点自动更新
+                    // 恢复被中断的更新状态；安排月度定时；全新库/缺省数据自动补齐全国网点；到点自动更新
+                    var autoFillStarted = false
                     withContext(Dispatchers.IO) {
                         runCatching {
                             UpdateManager.load(context.applicationContext, repo)
                             UpdateScheduler.scheduleNext(context.applicationContext)
-                            val started = UpdateManager.maybeRunScheduled(
+                            autoFillStarted = UpdateManager.maybeRunAutoFill(
+                                context.applicationContext, repo,
+                                prefs.getInt("update_concurrency", 4),
+                            )
+                            val started = if (autoFillStarted) false else UpdateManager.maybeRunScheduled(
                                 context.applicationContext, repo,
                                 prefs.getString("update_mode", "smart") ?: "smart",
                                 prefs.getInt("update_concurrency", 4),
                             )
-                            if (started) version++
+                            if (autoFillStarted || started) version++
                         }
+                    }
+                    if (autoFillStarted) {
+                        Toast.makeText(
+                            context.applicationContext,
+                            "检测到全新数据库或省份不完整，正在后台补齐全国 31 省网点（仅新增，不覆盖已有记录）",
+                            Toast.LENGTH_LONG,
+                        ).show()
                     }
                 }
                 StampAlbumApp(

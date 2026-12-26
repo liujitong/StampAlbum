@@ -104,6 +104,10 @@ object OfficialApi {
         province: String, city: String = "", county: String = "", sitename: String = "",
         log: (String) -> Unit = {}, shouldStop: () -> Boolean = { false }, retries: Int = 2,
     ): RegionFetchResult {
+        if (Regions.isExcludedProvince(province)) {
+            log("  港澳台不属于中国邮政网点范围，已跳过")
+            return RegionFetchResult(emptyList(), 0, 0, ok = true)
+        }
         val result = mutableListOf<JSONObject>()
         var page = 1
         var total: Int? = null
@@ -183,7 +187,8 @@ object OfficialApi {
         scopeProvince: String, scopeCity: String = "", scopeCounty: String = "",
     ): ApplyStats {
         val stats = ApplyStats(total = items.size)
-        if (items.isEmpty() || mode !in setOf("add", "smart", "full")) return stats
+        if (items.isEmpty() || mode !in setOf("add", "smart", "full") ||
+            Regions.isExcludedProvince(scopeProvince)) return stats
         val now = StampDb.nowIso()
         val today = LocalDate.now().toString()
         db.beginTransaction()
@@ -224,7 +229,7 @@ object OfficialApi {
             )
             for (item in items) {
                 val f = fields(item)
-                if (f.sitename.isBlank()) continue
+                if (f.sitename.isBlank() || Regions.isExcludedProvince(f.province)) continue
                 val key = naturalKey(f.province, f.city, f.county, f.sitename)
                 var existingId = byKey[key]
                 if (existingId == null) existingId = byShort["${f.county}|${f.sitename}"]

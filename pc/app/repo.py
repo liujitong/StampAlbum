@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Iterable, Optional
 
 from . import achievements as achievement_engine
-from . import schedule
+from . import regions, schedule
 from .db import sha256_bytes, utc_now
 
 SORTS = {
@@ -66,7 +66,7 @@ def list_provinces(conn: sqlite3.Connection) -> list[str]:
         'SELECT DISTINCT "Province" FROM "PostOfficeInformation" '
         'WHERE "DeletedAt" IS NULL AND "Province" IS NOT NULL AND "Province" != "" ORDER BY "Province"'
     ).fetchall()
-    return [r[0] for r in rows]
+    return [r[0] for r in rows if not regions.is_excluded_province(r[0])]
 
 
 def list_cities(conn: sqlite3.Connection, province: str = "") -> list[str]:

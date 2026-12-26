@@ -29,7 +29,7 @@ def qapp():
 def window(qapp, seeded_db, tmp_path):
     from app.ui.main_window import MainWindow
     settings = dict(load_settings(), theme="light", font_scale=100, lan_port=18877,
-                    db_path=seeded_db, window_geometry="")
+                    db_path=seeded_db, window_geometry="", auto_fill_enabled=False)
     win = MainWindow(seeded_db, settings)
     win.ctx.backups_dir = tmp_path / "backups"
     win.resize(1280, 820)
