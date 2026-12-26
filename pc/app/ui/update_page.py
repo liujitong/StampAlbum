@@ -157,7 +157,9 @@ class UpdatePage(QWidget):
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(14)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.tree.setUniformRowHeights(True)
         self.tree.itemChanged.connect(self._on_tree_changed)
+        theme.style_data_view(self.tree)
         picker_card.body.addWidget(self.tree, 1)
         mode_row = QHBoxLayout()
         mode_row.addWidget(BodyLabel("同步模式"))
@@ -184,7 +186,9 @@ class UpdatePage(QWidget):
         splitter.addWidget(picker_card)
 
         right = QWidget()
-        right.setStyleSheet("background: transparent;")
+        right.setObjectName("updateRightPanel")
+        # 只作用于容器本身，避免子表格/日志的调色板被透明样式染黑
+        right.setStyleSheet("QWidget#updateRightPanel{background: transparent;}")
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(12)
@@ -201,6 +205,10 @@ class UpdatePage(QWidget):
         for idx, width in enumerate((180, 70, 56, 56, 56, 56, 70)):
             self.result_table.setColumnWidth(idx, width)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+        self.result_table.verticalHeader().setDefaultSectionSize(36)
+        self.result_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.result_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        theme.style_data_view(self.result_table)
         result_card.body.addWidget(self.result_table)
         right_layout.addWidget(result_card, 3)
 
@@ -216,9 +224,7 @@ class UpdatePage(QWidget):
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(800)
         self.log_view.setMinimumHeight(130)
-        self.log_view.setStyleSheet(
-            f"QPlainTextEdit{{background:{theme.palette()['surface_alt']}; border:none; border-radius:8px;"
-            f"padding:8px; font-family: Consolas, 'Microsoft YaHei UI'; font-size:12px;}}")
+        theme.style_log_view(self.log_view)
         log_card.body.addWidget(self.log_view)
         right_layout.addWidget(log_card, 2)
 
@@ -230,7 +236,11 @@ class UpdatePage(QWidget):
         self.history_table.setShowGrid(False)
         self.history_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.history_table.verticalHeader().setDefaultSectionSize(34)
+        self.history_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.history_table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.history_table.setMaximumHeight(150)
+        theme.style_data_view(self.history_table)
         history_card.body.addWidget(self.history_table)
         right_layout.addWidget(history_card, 1)
 

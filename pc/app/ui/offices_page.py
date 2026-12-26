@@ -9,8 +9,8 @@ from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFormLayout, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QHeaderView,
-                               QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea, QSplitter,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import (BodyLabel, CaptionLabel, CheckBox, ComboBox, FluentIcon, LineEdit,
                             PrimaryPushButton, PushButton, SearchLineEdit, StrongBodyLabel,
                             SwitchButton, TransparentToolButton)
@@ -363,9 +363,10 @@ class SceneEditor(QWidget):
             num_label.setMinimumWidth(26)
             top.addWidget(num_label)
             name_edit = LineEdit()
-            name_edit.setPlaceholderText("风景戳/文化日戳名称（如：朱德旧居）")
+            name_edit.setPlaceholderText("景戳名称（如：朱德旧居）")
             name_edit.setText(entry.get("name") or "")
             name_edit.setMinimumHeight(32)
+            name_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             name_edit.textChanged.connect(lambda text, i=index: self._on_name_changed(i, text))
             top.addWidget(name_edit, 1)
             delete_btn = TransparentToolButton(FluentIcon.DELETE)
@@ -375,6 +376,9 @@ class SceneEditor(QWidget):
             body.addLayout(top)
             picker_btn = PushButton(FluentIcon.PHOTO, "选择对应的戳卡图片")
             picker_btn.setMinimumHeight(34)
+            picker_btn.setMinimumWidth(0)
+            # 允许按钮随侧栏宽度收缩，避免长戳卡名把整张详情卡撑出横向滚动区
+            picker_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             picker_btn.setToolTip("从本局已上传的戳卡图片中选择对应图片")
             picker_btn.clicked.connect(lambda _=False, i=index: self._open_picker(i))
             body.addWidget(picker_btn)
@@ -419,14 +423,18 @@ class SceneEditor(QWidget):
         if linked is None:
             if uid:
                 button.setText("戳卡图片已删除，点击重新选择")
+                button.setToolTip("原戳卡图片已删除或未同步，请重新选择")
             else:
                 button.setText("选择对应的戳卡图片")
+                button.setToolTip("从本局已上传的戳卡图片中选择对应图片")
             button.setIcon(FluentIcon.PHOTO)
             button.setIconSize(QSize(18, 18))
             return
         idx, image = linked
         name = image.get("name") or captions.UNNAMED_CARD
-        button.setText(f"对应戳卡图片：#{idx} {name}")
+        short_name = name if len(name) <= 14 else name[:13] + "…"
+        button.setText(f"对应戳卡图片：#{idx} {short_name}")
+        button.setToolTip(f"对应戳卡图片：#{idx} {name}")
         pixmap = QPixmap()
         pixmap.loadFromData(image.get("data") or b"")
         if not pixmap.isNull():
@@ -592,27 +600,40 @@ class OfficesPage(QWidget):
         self.table.setShowGrid(False)
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.table.verticalHeader().setDefaultSectionSize(40)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.verticalHeader().setDefaultSectionSize(44)
+        theme.style_data_view(self.table)
         header_view = self.table.horizontalHeader()
         header_view.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header_view.setStretchLastSection(False)
-        widths = [50, 80, 80, 80, 160, 66, 190, 56, 56, 120]
+        widths = [44, 72, 72, 72, 146, 78, 150, 50, 50, 116]
         for index, width in enumerate(widths):
             self.table.setColumnWidth(index, width)
         header_view.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        for index in (0, 5, 7, 8):
+            item = self.table.horizontalHeaderItem(index)
+            if item is not None:
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.table.itemSelectionChanged.connect(self._on_selection)
         self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.cellDoubleClicked.connect(lambda row, col: self._open_viewer_for_row(row))
-        splitter.addWidget(self.table)
+        table_card = SurfaceCard(padding=8)
+        table_card.body.setSpacing(0)
+        table_card.body.addWidget(self.table)
+        splitter.addWidget(table_card)
 
         detail_scroll = QScrollArea()
         detail_scroll.setWidgetResizable(True)
         detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
         detail_scroll.setStyleSheet("QScrollArea{background: transparent; border: none;}")
-        detail_scroll.setMinimumWidth(380)
-        detail_scroll.setMaximumWidth(440)
+        detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        detail_scroll.setMinimumWidth(430)
+        detail_scroll.setMaximumWidth(500)
+        self.detail_scroll = detail_scroll
         self.detail_container = QWidget()
-        self.detail_container.setStyleSheet("background: transparent;")
+        self.detail_container.setObjectName("officeDetailContainer")
+        self.detail_container.setStyleSheet("QWidget#officeDetailContainer{background: transparent;}")
         self.detail_layout = QVBoxLayout(self.detail_container)
         self.detail_layout.setContentsMargins(0, 0, 2, 0)
         self.detail_layout.setSpacing(12)
@@ -766,7 +787,9 @@ class OfficesPage(QWidget):
         for row_index, row in enumerate(rows):
             ri, jing = row["Status_ri"] or 0, row["Status_jing"] or 0
             flags = schedule.row_flags(row)
-            day_summary = schedule.summarize(flags, row["OpenHours"] or "")
+            hours = row["OpenHours"] or ""
+            day_summary = schedule.summarize(flags, "")
+            day_tooltip = schedule.summarize(flags, hours)
             values = [
                 "★" if row["Favorite"] else "☆",
                 row["Province"] or "", row["City"] or "", row["County"] or "",
@@ -777,10 +800,13 @@ class OfficesPage(QWidget):
             ]
             for col, text in enumerate(values):
                 item = QTableWidgetItem(str(text))
+                item.setToolTip(str(text))
                 if col == 0:
                     item.setData(Qt.ItemDataRole.UserRole, row["ID"])
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     item.setForeground(QColor(pal["amber"] if row["Favorite"] else pal["muted"]))
+                if col == 5:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if col in (7, 8):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     if (col == 7 and ri == 1) or (col == 8 and jing == 1):
@@ -792,6 +818,8 @@ class OfficesPage(QWidget):
                 if col == 9:
                     known = schedule.flags_known(flags)
                     item.setForeground(QColor(pal["primary"] if known else pal["muted"]))
+                    if day_tooltip and day_tooltip != day_summary:
+                        item.setToolTip(day_tooltip)
                 if col == 4:
                     font = item.font()
                     font.setBold(True)
@@ -825,18 +853,31 @@ class OfficesPage(QWidget):
         self._render_detail()
         self.ctx.notify_data_changed()
 
+    def _scroll_detail_top(self) -> None:
+        bar = self.detail_scroll.verticalScrollBar() if getattr(self, "detail_scroll", None) is not None else None
+        if bar is not None:
+            bar.setValue(0)
+
     def _on_selection(self) -> None:
         if self._loading:
             return
         rows = self.table.selectionModel().selectedRows()
         if not rows:
+            changed = self.current_id is not None
             self.current_id = None
             self._render_detail()
+            if changed:
+                QTimer.singleShot(0, self._scroll_detail_top)
             return
         index = rows[0].row()
         if 0 <= index < len(self._rows):
-            self.current_id = self._rows[index]["ID"]
+            new_id = self._rows[index]["ID"]
+            changed = new_id != self.current_id
+            self.current_id = new_id
             self._render_detail()
+            if changed:
+                # 切换网点时详情栏回到顶部，避免停在上一个网点的滚动位置（顶部卡片被截断）
+                QTimer.singleShot(0, self._scroll_detail_top)
 
     # ------------------------------------------------------------ 详情
     def _clear_detail(self) -> None:

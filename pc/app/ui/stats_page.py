@@ -11,7 +11,7 @@ from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, Pivot,
 
 from .. import repo
 from ..context import AppContext
-from . import widgets
+from . import theme, widgets
 from .widgets import (ActivityHeatmap, DonutChart, HBarChart, MetricCard, MonthBars, PageHeader,
                       SurfaceCard, card_title)
 
@@ -34,7 +34,9 @@ class StatsPage(QWidget):
         scroll.setStyleSheet("QScrollArea{background: transparent; border: none;} QScrollArea > QWidget > QWidget{background: transparent;}")
         root.addWidget(scroll, 1)
         content = QWidget()
-        content.setStyleSheet("background: transparent;")
+        content.setObjectName("statsContent")
+        # 只作用于容器本身；不能用无选择器的 background:transparent，否则会把子表格调色板染黑
+        content.setStyleSheet("QWidget#statsContent{background: transparent;}")
         body = QVBoxLayout(content)
         body.setContentsMargins(0, 0, 6, 8)
         body.setSpacing(14)
@@ -149,7 +151,11 @@ class StatsPage(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setMinimumHeight(340)
+        theme.style_data_view(self.table)
         stack_layout.addWidget(self.table)
         tab_card.body.addWidget(self.table, 1)
         body.addWidget(tab_card)

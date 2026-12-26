@@ -72,6 +72,7 @@ class BackupListDialog(QDialog):
         layout.addWidget(CaptionLabel("恢复前会自动备份当前数据库；恢复后页面数据会刷新。"))
         self.list_widget = QListWidget()
         self.list_widget.setAlternatingRowColors(False)
+        theme.style_data_view(self.list_widget, bordered=True)
         for path in backups:
             size = path.stat().st_size / 1024
             modified = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")

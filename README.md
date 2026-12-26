@@ -1,12 +1,22 @@
-# 邮戳集邮册（StampAlbum）v3.2.3
+# 邮戳集邮册（StampAlbum）v3.2.4
 
-集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.3 把「风景戳/文化日戳」改为**手动添加/删除的编号条目 + 从本局已上传戳卡图片中选择对应图片**，不再由系统自动拆分识别；本局无景戳时整块置灰不可编辑，旧版景戳文字与戳卡名无损迁移并尽可能自动关联唯一图片。
+集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.4 修复 Windows 系统深色模式下 PC 浅色界面「内部又黑又白」的问题：原生表格、树、列表、日志框统一跟随应用调色板与圆角卡片风格，并优化网点管理页详情栏对齐、完整显示与滚动复位；安卓同步版本号 3.2.4。v3.2.3 已把「风景戳/文化日戳」改为**手动添加/删除的编号条目 + 从本局已上传戳卡图片中选择对应图片**，不再由系统自动拆分识别；本局无景戳时整块置灰不可编辑，旧版景戳文字与戳卡名无损迁移并尽可能自动关联唯一图片。
 
 - **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
 - **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
 - **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / ImageMeta / SyncLog；数据库 schema v4，旧 v3/v3.1 库启动时自动备份并无损升级
 - **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图 + 长期信任免配对码），双端互通；营业日程、营业时间、风景戳/文化日戳条目及关联图片（按 `Image.UID`）、图片自定义名称全部随同步传播
 - **应用更新**：PC 与安卓内置更新模块，从 GitHub / Gitee Release 发现新版本、下载并校验 SHA-256，PC 自替换重启、安卓调起系统安装
+
+## v3.2.4 亮点（详见 [docs/release-notes-v3.2.4.md](docs/release-notes-v3.2.4.md) 与 [docs/v3.2.4-test-report.md](docs/v3.2.4-test-report.md)）
+
+| 方向 | 落地 |
+| --- | --- |
+| 修复「内部又黑又白」 | 根因是 Windows 系统为深色主题时，Qt 原生控件继承系统深色调色板，而 QFluentWidgets 处于浅色主题。现在 `theme.apply_theme` 同步设置整个应用的 `QPalette`（随浅色/深色主题与品牌色切换），原生控件不再跟随系统深色变黑 |
+| 原生数据控件统一美化 | 网点管理、统计中心、官网更新（区域树/结果表/历史表/实时日志）、备份恢复列表、局域网日志统一纳入应用级样式：柔和表面色、浅色表头、圆角、悬停与选中态、行分隔线、无沉陷边框；日志框使用等宽字体与主题表面色 |
+| 网点管理页与详情栏 | 表格放入圆角卡片，行高 44、表头 38，列宽重新平衡，长文本保留悬停提示；营业日程列只显示星期摘要并在悬停提示中给出完整营业时间；详情栏固定舒适宽度（430–500px）且长戳卡名的选图按钮可收缩，切换网点时详情自动回到顶部，右侧卡片不再横向/纵向截断 |
+| 跨主题与多尺寸验证 | 浅色/深色主题、100%–150% 字号、1100×720 / 1280×820 / 1440×900 窗口下实测；PC pytest **68 项全部通过**（新增原生控件调色板与详情栏布局回归测试）；安卓 JVM 单测 **22 项全部通过**；打包版 v3.2.4 用隔离真实库副本启动 25 秒无异常 |
+| 同步发布 | PC 与安卓版本均升至 **3.2.4**（安卓 `versionCode = 9`）；部署 `集邮管理系统-v3.2.4.exe` 并删除旧版；GitHub / Gitee Release 上传 4 个资产 |
 
 ## v3.2.3 亮点（详见 [docs/release-notes-v3.2.3.md](docs/release-notes-v3.2.3.md) 与 [docs/v3.2.3-test-report.md](docs/v3.2.3-test-report.md)）
 
@@ -92,7 +102,7 @@
 打包 exe（已内置 `china_regions.json`）：
 
     python pc/build.py
-    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.3-PC.exe
+    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.4-PC.exe
     # 数据库 Post.db 放在 exe 同目录（或同目录 data/ 下）
 
 ## 快速开始（安卓）
@@ -135,13 +145,15 @@
 ## 应用程序内更新
 
 - 入口：PC「设置 → 应用更新」，安卓「设置 → 应用更新」；更新源可选自动（Gitee + GitHub）、仅 Gitee、仅 GitHub；支持打开设置/启动时自动检查。
-- Release 资产命名：`StampAlbum-3.2.3-PC.exe`、`StampAlbum-3.2.3-Android.apk`、`StampAlbum-3.2.3-Android-debug.apk`、`SHA256SUMS.txt`。
+- Release 资产命名：`StampAlbum-3.2.4-PC.exe`、`StampAlbum-3.2.4-Android.apk`、`StampAlbum-3.2.4-Android-debug.apk`、`SHA256SUMS.txt`。
 - 安全：只接受 HTTPS 资产链接；下载先写 `.part`，APK 检查 ZIP 文件头；Release 附带校验文件时强制比对 SHA-256，不匹配立即删除；PC 安装脚本做 PID 等待与重试并记录 `apply_update.log`；安卓通过 FileProvider 授权安装。
 - 发布：`scripts/publish_release.ps1` 可把 `dist/` 资产发布到 Gitee 与 GitHub Release。
 
 ## 目录文档
 
 - [docs/design-research.md](docs/design-research.md) — 界面、同步与并发调研
+- [docs/v3.2.4-test-report.md](docs/v3.2.4-test-report.md) — v3.2.4 测试总结
+- [docs/release-notes-v3.2.4.md](docs/release-notes-v3.2.4.md) — v3.2.4 Release 说明
 - [docs/v3.2.3-test-report.md](docs/v3.2.3-test-report.md) — v3.2.3 测试总结
 - [docs/release-notes-v3.2.3.md](docs/release-notes-v3.2.3.md) — v3.2.3 Release 说明
 - [docs/v3.2.2-test-report.md](docs/v3.2.2-test-report.md) — v3.2.2 测试总结

@@ -303,6 +303,59 @@ def test_settings_theme_update_source_and_data(window, qapp):
     assert "体检通过" in page.data_status.text()
 
 
+def test_native_controls_follow_app_theme_and_detail_layout(window, qapp):
+    """回归：系统深色时应用浅色界面，原生表格/树/日志不能变黑；详情栏不横向截断。"""
+    from PySide6.QtGui import QColor, QPalette
+
+    try:
+        theme.apply_theme(qapp, {"theme": "light", "font_scale": 100})
+        pal = theme.palette()
+        assert qapp.palette().color(QPalette.ColorRole.Base).name() == QColor(pal["surface"]).name()
+        assert qapp.palette().color(QPalette.ColorRole.Window).name() == QColor(pal["bg"]).name()
+        assert "appDataView" in qapp.styleSheet()
+
+        window.navigate("offices")
+        qapp.processEvents()
+        page = window.pages["offices"]
+        assert page.table.property("appDataView") is True
+        assert page.table.horizontalHeader().property("appDataHeader") is True
+        base = page.table.viewport().palette().color(page.table.viewport().backgroundRole())
+        assert base.name() == QColor(pal["surface"]).name()
+        assert page.table.verticalHeader().defaultSectionSize() == 44
+        # 选中网点后：详情卡片不超出视口（无横向截断），切换网点回到顶部
+        page.table.selectRow(0)
+        qapp.processEvents()
+        assert page.detail_scroll.horizontalScrollBar().maximum() == 0
+        assert page.detail_container.minimumSizeHint().width() <= page.detail_scroll.viewport().width()
+        page.detail_scroll.verticalScrollBar().setValue(120)
+        page.table.selectRow(1)
+        qapp.processEvents()
+        assert page.detail_scroll.verticalScrollBar().value() == 0
+
+        # 其余页面的原生控件也都纳入统一主题
+        window.navigate("stats")
+        qapp.processEvents()
+        stats = window.pages["stats"]
+        assert stats.table.property("appDataView") is True
+        assert stats.table.viewport().palette().color(QPalette.ColorRole.Base).name() == QColor(pal["surface"]).name()
+        window.navigate("update")
+        qapp.processEvents()
+        upd = window.pages["update"]
+        assert upd.tree.property("appDataView") is True
+        assert upd.result_table.property("appDataView") is True
+        assert upd.history_table.property("appDataView") is True
+        assert upd.log_view.property("appLogView") is True
+
+        # 切到深色主题：调色板同步为深色表面色，而不是固定浅色
+        theme.apply_theme(qapp, {"theme": "dark", "font_scale": 100})
+        dpal = theme.palette()
+        assert qapp.palette().color(QPalette.ColorRole.Base).name() == QColor(dpal["surface"]).name()
+        dark_base = page.table.viewport().palette().color(QPalette.ColorRole.Base).name()
+        assert dark_base == QColor(dpal["surface"]).name()
+    finally:
+        theme.apply_theme(qapp, {"theme": "light", "font_scale": 100})
+
+
 def test_dialog_helpers(qapp):
     from app.ui import dialogs
     pixmap = dialogs.make_qr_pixmap("stampalbum://pair?host=127.0.0.1&port=8765&pin=123456")

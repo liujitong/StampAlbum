@@ -11,6 +11,7 @@ from qfluentwidgets import (
 )
 
 from ..lan import LanServer, lan_addresses
+from . import theme
 from .dialogs import toast
 from .widgets import PageHeader
 
@@ -101,7 +102,7 @@ class LanPage(QWidget):
         self.log_view = QPlainTextEdit(self)
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("启动服务后，这里会显示手机连接与字段覆盖记录。")
-        self.log_view.setStyleSheet("font-family: Consolas, 'Microsoft YaHei UI'; font-size: 12px;")
+        theme.style_log_view(self.log_view)
         log_layout.addWidget(self.log_view, 1)
         root.addWidget(log_card, 1)
 
