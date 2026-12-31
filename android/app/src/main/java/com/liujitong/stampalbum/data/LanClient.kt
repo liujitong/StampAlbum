@@ -369,7 +369,8 @@ object LanClient {
      * 2) 将手机端更新/新增（含软删除墓碑）签名提交到电脑；
      * 3) 双向补齐戳图（下载校验 SHA-256，上传校验 SHA-256）。
      */
-    fun syncAll(context: Context, repo: Repository, host: String, port: Int, pin: String, progress: (String) -> Unit): LanSyncReport {
+    fun syncAll(context: Context, repo: Repository, host: String, port: Int, pin: String, progress: (String, Float) -> Unit): LanSyncReport {
+        fun p(text: String, frac: Float = -1f) = progress(text, frac)
         val db = repo.sqlite()
         val localDevice = repo.deviceId()
         val modelName = android.os.Build.MODEL ?: "Android"
@@ -380,7 +381,7 @@ object LanClient {
         val savedSecret = loadTrustSecret(context, pcId)
         var handshake: JSONObject
         if (!savedSecret.isNullOrBlank()) {
-            progress("已信任电脑，免配对码连接中…")
+            p("已信任电脑，免配对码连接中…", 0.02f)
             try {
                 handshake = handshake(host, port, "", localDevice, modelName, savedSecret)
             } catch (_: LanTrustExpiredException) {
@@ -388,12 +389,12 @@ object LanClient {
                 if (pin.length != 6) {
                     throw IllegalStateException("电脑端已清除信任，请重新输入 6 位配对码")
                 }
-                progress("信任已失效，使用配对码重新配对…")
+                p("信任已失效，使用配对码重新配对…", 0.03f)
                 handshake = handshake(host, port, pin, localDevice, modelName, null)
             }
         } else {
             if (pin.length != 6) throw IllegalStateException("首次连接请输入电脑端显示的 6 位配对码")
-            progress("首次配对中…")
+            p("首次配对中…", 0.02f)
             handshake = handshake(host, port, pin, localDevice, modelName, null)
         }
         val freshSecret = handshake.optString("device_secret")
@@ -401,8 +402,9 @@ object LanClient {
             saveTrust(context, pcId, freshSecret, pcName, host, port)
         }
         val token = handshake.getString("token")
-        progress("正在获取电脑端快照…")
+        p("正在获取电脑端快照…", 0.05f)
         val snapshot = fetchSnapshot(host, port, token)
+        p("已获取电脑端快照，准备合并…", 0.20f)
         val remoteDevice = snapshot.optString("device_id")
         val remoteName = snapshot.optString("device_name").ifBlank { host }
         val remoteOffices = mutableMapOf<String, JSONObject>()
@@ -427,26 +429,56 @@ object LanClient {
         db.beginTransaction()
         try {
             // ---------- 1) 合并网点 ----------
-            progress("正在合并网点…")
+            p("正在合并网点 0/${remoteOffices.size}…", 0.20f)
+            var mergedOffices = 0
             data class LocalOffice(val id: Long, val uid: String, val ts: String, val deletedAt: String?)
+            fun officeKey(p: String?, c: String?, co: String?, n: String?): String =
+                listOf(p, c, co, n).joinToString("|") { (it ?: "").trim() }
             val localByUid = mutableMapOf<String, LocalOffice>()
             val natural = mutableMapOf<String, String>()
             db.rawQuery("SELECT ID, UID, Province, City, County, Sitename, UpdatedAt, DeletedAt FROM PostOfficeInformation", null).use { c ->
                 while (c.moveToNext()) {
                     val uid = c.getString(1) ?: continue
                     localByUid[uid] = LocalOffice(c.getLong(0), uid, ts(c.getString(6)), c.getString(7))
-                    if (c.getString(7) == null) natural[listOf(c.getString(2), c.getString(3), c.getString(4), c.getString(5)).joinToString("|")] = uid
+                    if (c.getString(7) == null) natural[officeKey(c.getString(2), c.getString(3), c.getString(4), c.getString(5))] = uid
                 }
             }
             remoteOffices.forEach { (uid, item) ->
+                mergedOffices++
+                if (mergedOffices % 1000 == 0 || mergedOffices == remoteOffices.size) {
+                    p("正在合并网点 $mergedOffices/${remoteOffices.size}…", 0.20f + 0.35f * mergedOffices / maxOf(1, remoteOffices.size))
+                }
                 val incomingTs = ts(item.optString("updated_at").takeIf { it.isNotBlank() })
                 val deleted = item.optString("deleted_at").takeIf { it.isNotBlank() && !item.isNull("deleted_at") }
                 if (deleted == null && Regions.isExcludedProvince(item.optString("province"))) return@forEach
+                val p = item.optString("province").trim()
+                val ci = item.optString("city").trim()
+                val co = item.optString("county").trim()
+                val sn = item.optString("sitename").trim()
+                val nkey = officeKey(p, ci, co, sn)
                 var local = localByUid[uid]
                 if (local == null && uid.isBlank()) return@forEach
+                // 旧版两端独立全国补齐得到过不同的随机 UID：按自然键认领本地记录并统一到远端 UID，
+                // 同时改写本地跑戳/戳图的 PostOfficeUID，后续推送与传图才不会重复或失联。
+                if (local == null && deleted == null) {
+                    val localUid = natural[nkey]
+                    if (localUid != null && localUid != uid) {
+                        val old = localByUid[localUid]
+                        if (old != null) {
+                            db.update("PostOfficeInformation",
+                                ContentValues().apply { put("UID", uid) }, "ID=?", arrayOf(old.id.toString()))
+                            db.execSQL("UPDATE Postmark SET PostOfficeUID=? WHERE PostOfficeUID=?", arrayOf(uid, localUid))
+                            db.execSQL("UPDATE Image SET PostOfficeUID=? WHERE PostOfficeUID=?", arrayOf(uid, localUid))
+                            localByUid.remove(localUid)
+                            local = old.copy(uid = uid)
+                            localByUid[uid] = local
+                            natural[nkey] = uid
+                        }
+                    }
+                }
                 val values = ContentValues().apply {
-                    put("Province", item.optString("province")); put("City", item.optString("city"))
-                    put("County", item.optString("county")); put("Sitename", item.optString("sitename"))
+                    put("Province", p); put("City", ci)
+                    put("County", co); put("Sitename", sn)
                     put("ZipCode", item.optString("zipcode")); put("Jinrong", item.optString("jinrong"))
                     put("Address", item.optString("address")); put("Phone", item.optString("phone"))
                     put("Time", item.optString("time")); put("SiteSuffix", item.optString("site_suffix"))
@@ -473,6 +505,7 @@ object LanClient {
                         values.put("UID", uid)
                         db.insert("PostOfficeInformation", null, values)
                         localByUid[uid] = LocalOffice(-1, uid, incomingTs, null)
+                        if (nkey.replace("|", "").isNotBlank()) natural[nkey] = uid
                         pulled++
                     }
                 } else {
@@ -487,11 +520,13 @@ object LanClient {
                         localByUid[uid] = local.copy(ts = incomingTs, deletedAt = deleted)
                         pulled++
                     }
+                    if (deleted == null && nkey.replace("|", "").isNotBlank()) natural[nkey] = uid
                 }
             }
 
             // ---------- 2) 合并跑戳 ----------
-            progress("正在合并跑戳记录…")
+            p("正在合并跑戳记录 0/${remotePms.size}…", 0.55f)
+            var mergedPms = 0
             data class LocalPm(val officeId: Long, val ts: String)
             val officeIdByUid = mutableMapOf<String, Long>()
             db.rawQuery("SELECT ID, UID FROM PostOfficeInformation", null).use { c ->
@@ -502,6 +537,10 @@ object LanClient {
                 while (c.moveToNext()) pmByOffice[c.getLong(0)] = LocalPm(c.getLong(0), ts(c.getString(1)))
             }
             remotePms.forEach { (officeUid, item) ->
+                mergedPms++
+                if (mergedPms % 1000 == 0 || mergedPms == remotePms.size) {
+                    p("正在合并跑戳记录 $mergedPms/${remotePms.size}…", 0.55f + 0.10f * mergedPms / maxOf(1, remotePms.size))
+                }
                 val officeId = officeIdByUid[officeUid] ?: return@forEach
                 val incomingTs = ts(item.optString("updated_at"))
                 val local = pmByOffice[officeId]
@@ -532,7 +571,7 @@ object LanClient {
             }
 
             // ---------- 3) 戳图元数据与下载 ----------
-            progress("正在对比戳图…")
+            p("正在对比戳图…", 0.66f)
             db.rawQuery("SELECT ID, UID, UpdatedAt, DeletedAt, length(img) FROM Image", null).use { c ->
                 while (c.moveToNext()) {
                     val uid = c.getString(1) ?: continue
@@ -569,7 +608,7 @@ object LanClient {
         // 下载图片（不在事务中，避免长时间持锁）
         for (uid in downloadList) {
             val item = remoteImages[uid] ?: continue
-            progress("正在下载戳图 ${imagesDown + 1}/${downloadList.size}…")
+            p("正在下载戳图 ${imagesDown + 1}/${downloadList.size}…", 0.66f + 0.09f * (imagesDown + 1) / maxOf(1, downloadList.size))
             val (bytes, headerSha, headerName) = downloadImage(host, port, token, uid)
             val expected = item.optString("sha256")
             val actual = StampDb.sha256(bytes)
@@ -595,20 +634,32 @@ object LanClient {
         }
 
         // ---------- 4) 推送本地更新到电脑 ----------
-        progress("正在上传手机端变更…")
+        p("正在比对差异…", 0.75f)
         val pushOffices = JSONArray()
         val pushPms = JSONArray()
         val pushImages = JSONArray()
         val liveImages = mutableListOf<JSONObject>()
+        // 仅用于推送前的差异判断，避免同时间戳但内容相同的记录被反复上传
+        fun jstr(o: JSONObject?, key: String): String = if (o == null || o.isNull(key)) "" else o.optString(key)
+        fun officeDiffers(local: JSONObject, remote: JSONObject): Boolean {
+            val fields = listOf("province", "city", "county", "sitename", "zipcode", "jinrong", "address",
+                "phone", "time", "site_suffix", "update_time", "deleted_at", "open_hours")
+            if (fields.any { jstr(local, it) != jstr(remote, it) }) return true
+            if (local.optInt("favorite", 0) != remote.optInt("favorite", 0)) return true
+            return local.optJSONArray("open_days")?.toString() != remote.optJSONArray("open_days")?.toString()
+        }
+        fun postmarkDiffers(local: JSONObject, remote: JSONObject): Boolean {
+            if (local.optInt("status_ri", 0) != remote.optInt("status_ri", 0)) return true
+            if (local.optInt("status_jing", 0) != remote.optInt("status_jing", 0)) return true
+            return listOf("note", "jing_information", "jing_cards", "update_time", "deleted_at")
+                .any { jstr(local, it) != jstr(remote, it) }
+        }
         db.rawQuery("SELECT * FROM PostOfficeInformation ORDER BY ID", null).use { c ->
             while (c.moveToNext()) {
                 val uid = c.text("UID") ?: continue
                 val localTs = ts(c.text("UpdatedAt"))
                 val remote = remoteOffices[uid]
-                val need = remote == null || localTs > ts(remote.optString("updated_at")) ||
-                    (localTs == ts(remote.optString("updated_at")) && localDevice > remoteDevice)
-                if (!need) continue
-                pushOffices.put(JSONObject().apply {
+                val obj = JSONObject().apply {
                     put("uid", uid); put("province", c.text("Province")); put("city", c.text("City"))
                     put("county", c.text("County")); put("sitename", c.text("Sitename"))
                     put("zipcode", c.text("ZipCode")); put("jinrong", c.text("Jinrong"))
@@ -623,7 +674,13 @@ object LanClient {
                     }
                     put("open_days", days); put("open_hours", c.text("OpenHours") ?: "")
                     put("favorite", c.intOr("Favorite", 0))
-                })
+                }
+                val need = if (remote == null) true else {
+                    val remoteTs = ts(remote.optString("updated_at"))
+                    localTs > remoteTs ||
+                        (localTs == remoteTs && localDevice > remoteDevice && officeDiffers(obj, remote))
+                }
+                if (need) pushOffices.put(obj)
             }
         }
         val officeUidById = mutableMapOf<Long, String>()
@@ -635,17 +692,20 @@ object LanClient {
                 val officeUid = c.text("PostOfficeUID") ?: officeUidById[c.getLong(c.getColumnIndexOrThrow("PostOfficeID"))] ?: continue
                 val localTs = ts(c.text("UpdatedAt"))
                 val remote = remotePms[officeUid]
-                val need = remote == null || localTs > ts(remote.optString("updated_at")) ||
-                    (localTs == ts(remote.optString("updated_at")) && localDevice > remoteDevice)
-                if (!need) continue
-                pushPms.put(JSONObject().apply {
+                val obj = JSONObject().apply {
                     put("uid", c.text("UID") ?: StampDb.uuid()); put("office_uid", officeUid)
                     put("status_ri", c.intOr("Status_ri", 0)); put("status_jing", c.intOr("Status_jing", 0))
                     put("note", c.text("Note") ?: ""); put("jing_information", c.text("JingInformation") ?: "")
                     put("jing_cards", c.text("JingCards") ?: "")
                     put("update_time", c.text("Update_time")); put("updated_at", localTs)
                     put("deleted_at", c.text("DeletedAt"))
-                })
+                }
+                val need = if (remote == null) true else {
+                    val remoteTs = ts(remote.optString("updated_at"))
+                    localTs > remoteTs ||
+                        (localTs == remoteTs && localDevice > remoteDevice && postmarkDiffers(obj, remote))
+                }
+                if (need) pushPms.put(obj)
             }
         }
         db.rawQuery("SELECT ID, UID, PostOfficeUID, SHA256, UpdatedAt, DeletedAt, length(img), Name FROM Image ORDER BY ID", null).use { c ->
@@ -658,8 +718,9 @@ object LanClient {
                 val remote = remoteImages[uid]
                 val remoteTs = ts(remote?.optString("updated_at"))
                 val remoteHasBlob = remote?.optBoolean("has_blob") == true
-                val remoteMissingBlob = hasBlob && (remote == null || !remoteHasBlob ||
-                    localTs > remoteTs || (localTs == remoteTs && localDevice > remoteDevice))
+                // 远端已有图片二进制且时间不早于本地时无需重传；同时间戳不能按 device_id 再判一次，
+                // 否则本机 device_id 字典序较大时会把整库图片重新上传一遍。
+                val remoteMissingBlob = hasBlob && (remote == null || !remoteHasBlob || localTs > remoteTs)
                 val needMeta = remote == null || localTs > remoteTs ||
                     (localTs == remoteTs && (remoteHasBlob != hasBlob || remote.optString("name") != localName)) ||
                     remoteMissingBlob
@@ -679,10 +740,44 @@ object LanClient {
             }
         }
         if (pushOffices.length() > 0 || pushPms.length() > 0 || pushImages.length() > 0) {
-            val payload = JSONObject().apply {
-                put("device_id", localDevice); put("offices", pushOffices); put("postmarks", pushPms); put("images", pushImages)
+            // 全国补齐后首次同步可能有 5 万+ 网点/跑戳需要上传，单次请求会超过服务端体积上限或被重置；
+            // 按固定批次分段提交，每批独立事务，既保证稳定又避免一次性占用过多内存。
+            val totalPushItems = pushOffices.length() + pushPms.length() + pushImages.length()
+            var sentItems = 0
+            p("正在准备上传 $totalPushItems 条…", 0.82f)
+            fun sendBatch(offices: JSONArray, pms: JSONArray, images: JSONArray) {
+                val payload = JSONObject().apply {
+                    put("device_id", localDevice); put("offices", offices)
+                    put("postmarks", pms); put("images", images)
+                }
+                applyPayload(host, port, token, payload)
+                sentItems += offices.length() + pms.length() + images.length()
+                p("正在上传手机端变更 $sentItems/$totalPushItems…", 0.82f + 0.15f * sentItems / maxOf(1, totalPushItems))
             }
-            applyPayload(host, port, token, payload)
+            var i = 0
+            while (i < pushOffices.length()) {
+                val end = minOf(i + 4000, pushOffices.length())
+                val chunk = JSONArray()
+                for (j in i until end) chunk.put(pushOffices.get(j))
+                sendBatch(chunk, JSONArray(), JSONArray())
+                i = end
+            }
+            i = 0
+            while (i < pushPms.length()) {
+                val end = minOf(i + 8000, pushPms.length())
+                val chunk = JSONArray()
+                for (j in i until end) chunk.put(pushPms.get(j))
+                sendBatch(JSONArray(), chunk, JSONArray())
+                i = end
+            }
+            i = 0
+            while (i < pushImages.length()) {
+                val end = minOf(i + 10000, pushImages.length())
+                val chunk = JSONArray()
+                for (j in i until end) chunk.put(pushImages.get(j))
+                sendBatch(JSONArray(), JSONArray(), chunk)
+                i = end
+            }
             pushed = pushOffices.length() + pushPms.length()
         }
         // 上传戳图（先应用元数据，确保电脑端已存在网点）
@@ -693,7 +788,7 @@ object LanClient {
             val uid = entry.optString("uid")
             val bytes = repo.imageBytes(entry.optLong("row_id")) ?: continue
             val sha = StampDb.sha256(bytes)
-            progress("正在上传戳图 $uploadIndex/$uploadTotal…")
+            p("正在上传戳图 $uploadIndex/$uploadTotal…", 0.97f + 0.03f * uploadIndex / maxOf(1, uploadTotal))
             val result = uploadImage(host, port, token, uid, entry.optString("office_uid"), sha,
                 entry.optString("updated_at"), entry.optString("name"), bytes)
             if (result == "added" || result == "updated") imagesUp++

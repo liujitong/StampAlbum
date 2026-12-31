@@ -1,7 +1,10 @@
 package com.liujitong.stampalbum.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -307,8 +310,20 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
     var peers by remember { mutableStateOf<List<LanPeer>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var stage by remember { mutableStateOf("未连接") }
+    var lanProgress by remember { mutableStateOf(-1f) }
     var error by remember { mutableStateOf("") }
     var report by remember { mutableStateOf<LanSyncReport?>(null) }
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = pendingAction
+        pendingAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            stage = "未授予本地网络权限"
+            error = "局域网互传需要「附近的设备」权限，请在系统设置中允许后重试"
+        }
+    }
 
     fun trustedNames(): List<String> = LanClient.trustedRecords(appContext).map {
         it.optString("name").ifBlank { it.optString("host") }.ifBlank { "已信任电脑" }
@@ -328,16 +343,17 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
         if (pinInput.isNotBlank() && pinInput.length != 6) {
             error = "配对码应为 6 位数字（已信任电脑可留空）"; return
         }
-        busy = true; error = ""; report = null; stage = "正在连接电脑…"
+        busy = true; error = ""; report = null; stage = "正在连接电脑…"; lanProgress = -1f
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    LanClient.syncAll(appContext, repo, hostInput, portInput, pinInput) { s ->
-                        scope.launch(Dispatchers.Main) { stage = s }
+                    LanClient.syncAll(appContext, repo, hostInput, portInput, pinInput) { s, p ->
+                        scope.launch(Dispatchers.Main) { stage = s; lanProgress = p }
                     }
                 }
                 report = result
                 stage = result.message
+                lanProgress = 1f
                 prefs.edit().putString(
                     "lan_ip", if (portInput == 8765) hostInput else "$hostInput:$portInput",
                 ).apply()
@@ -347,6 +363,7 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
             } catch (e: Exception) {
                 error = e.message ?: "同步失败"
                 stage = "同步失败"
+                lanProgress = -1f
             } finally {
                 busy = false
             }
@@ -355,7 +372,7 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
 
     fun discoverAndMaybeSync(autoSync: Boolean) {
         if (busy) return
-        busy = true; error = ""; stage = "正在自动发现电脑…"
+        busy = true; error = ""; stage = "正在自动发现电脑…"; lanProgress = -1f
         scope.launch {
             val found = withContext(Dispatchers.IO) { LanClient.discover(appContext) }
             peers = found
@@ -384,9 +401,22 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
         }
     }
 
+    fun withLocalNetworkPermission(action: () -> Unit) {
+        val needsPermission = Build.VERSION.SDK_INT >= 37 &&
+            context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+        if (needsPermission) {
+            pendingAction = action
+            error = ""
+            stage = "正在请求本地网络权限…"
+            permissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else {
+            action()
+        }
+    }
+
     LaunchedEffect(Unit) {
-        // 进入局域网页即自动发现；若发现已信任电脑则直接自动同步，无需输入 IP 或配对码
-        discoverAndMaybeSync(autoSync = true)
+        // 进入局域网页即自动发现；Android 17+ 先申请本地网络权限；已信任电脑直接自动同步
+        withLocalNetworkPermission { discoverAndMaybeSync(autoSync = true) }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -409,13 +439,17 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { discoverAndMaybeSync(true) }, enabled = !busy) {
+                    OutlinedButton(onClick = {
+                        withLocalNetworkPermission { discoverAndMaybeSync(true) }
+                    }, enabled = !busy) {
                         if (busy) CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
                         else Text("自动发现")
                     }
                     Button(onClick = {
-                        val (host, port) = splitHostPort(ip)
-                        runSync(host, port, pin.trim())
+                        withLocalNetworkPermission {
+                            val (host, port) = splitHostPort(ip)
+                            runSync(host, port, pin.trim())
+                        }
                     }, enabled = !busy, modifier = Modifier.weight(1f)) {
                         if (busy) CircularProgressIndicator(Modifier.width(18.dp).height(18.dp), strokeWidth = 2.dp)
                         else Text("一键同步")
@@ -432,6 +466,15 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
                 }
                 if (stage.isNotBlank() && stage != "未连接") {
                     Text(stage, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                }
+                if (busy) {
+                    if (lanProgress in 0f..1f) {
+                        LinearProgressIndicator(progress = { lanProgress }, modifier = Modifier.fillMaxWidth())
+                        Text("${(lanProgress * 100).toInt()}%", fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
                 }
                 if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
             }

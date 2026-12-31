@@ -77,7 +77,8 @@ def test_achievement_dedication_curation_and_secret(tmp_path):
         assert items["fav5"]["unlocked"] is False and items["fav5"]["current"] == 1
         assert items["triple1"]["unlocked"] is True
         assert items["secret_night"]["unlocked"] is True
-        assert items["meta10"]["current"] == summary["unlocked"]
+        base_unlocked = sum(1 for a in summary["items"] if a["unlocked"] and a["category"] != "meta")
+        assert items["meta10"]["current"] == base_unlocked
         # 等级随积分单调
         assert achievements.level_info(0)["level"] == 1
         assert achievements.level_info(3000)["level"] == len(achievements.LEVELS)

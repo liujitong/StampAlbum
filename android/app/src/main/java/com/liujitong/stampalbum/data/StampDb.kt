@@ -25,6 +25,14 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
             return digest.joinToString("") { "%02x".format(it) }
         }
+        /** 跨设备确定性 UID：官网同一网点在 PC/安卓独立补齐后得到相同 UID，避免同步合并出重复记录。 */
+        fun stableUid(kind: String, vararg parts: String): String {
+            val raw = "stampalbum:" + kind + ":v1|" + parts.joinToString("|") { it.trim() }
+            return sha256(raw.toByteArray(Charsets.UTF_8)).take(32)
+        }
+        fun stableOfficeUid(province: String, city: String, county: String, sitename: String): String =
+            stableUid("office", province, city, county, sitename)
+        fun stablePostmarkUid(officeUid: String): String = stableUid("postmark", officeUid)
 
         fun legacyToIso(value: String?, fallback: String): String {
             if (value.isNullOrBlank()) return fallback
@@ -114,6 +122,30 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
         fun add(table: String, column: String, ddl: String) {
             if (column !in columns(table)) db.execSQL("ALTER TABLE \"$table\" ADD COLUMN \"$column\" $ddl")
         }
+        // 旧版 SyncLog 为 (Ts, Kind, Summary, Device)，新版为 (Category, Summary, CreatedAt)。
+        // 直接建索引会报 no such column: CreatedAt，且旧表 Ts/Kind NOT NULL 会卡住新日志写入，需无损重建。
+        val logCols = columns("SyncLog")
+        val logIsNew = "Category" in logCols && "CreatedAt" in logCols && "Ts" !in logCols && "Kind" !in logCols
+        if (!logIsNew) {
+            val catExpr = if ("Category" in logCols) "Category" else if ("Kind" in logCols) "Kind" else "NULL"
+            val atExpr = if ("CreatedAt" in logCols) "CreatedAt" else if ("Ts" in logCols) "Ts" else "NULL"
+            val sumExpr = if ("Summary" in logCols) "Summary" else "NULL"
+            db.execSQL("DROP TABLE IF EXISTS SyncLog_migrate_old")
+            db.execSQL("ALTER TABLE SyncLog RENAME TO SyncLog_migrate_old")
+            db.execSQL(
+                """CREATE TABLE "SyncLog" (
+                    "ID" INTEGER PRIMARY KEY AUTOINCREMENT,
+                    "Category" TEXT,
+                    "Summary" TEXT,
+                    "CreatedAt" TEXT
+                )"""
+            )
+            db.execSQL(
+                "INSERT INTO SyncLog (ID, Category, Summary, CreatedAt) " +
+                    "SELECT ID, $catExpr, $sumExpr, $atExpr FROM SyncLog_migrate_old"
+            )
+            db.execSQL("DROP TABLE SyncLog_migrate_old")
+        }
         add("PostOfficeInformation", "UID", "TEXT")
         add("PostOfficeInformation", "UpdatedAt", "TEXT")
         add("PostOfficeInformation", "DeletedAt", "TEXT")
@@ -141,6 +173,7 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
             "CREATE INDEX IF NOT EXISTS idx_poi_county ON PostOfficeInformation(County)",
             "CREATE INDEX IF NOT EXISTS idx_poi_sitename ON PostOfficeInformation(Sitename)",
             "CREATE INDEX IF NOT EXISTS idx_pm_office ON Postmark(PostOfficeID)",
+            "CREATE INDEX IF NOT EXISTS idx_pm_office_uid ON Postmark(PostOfficeUID)",
             "CREATE INDEX IF NOT EXISTS idx_img_office ON Image(PostOfficeID)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_poi_uid ON PostOfficeInformation(UID)",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_uid ON Postmark(UID)",
@@ -207,24 +240,76 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
                 )
             }
         }
+        // 不能直接 SELECT img：Android CursorWindow 单行约 2MB，大图会抛 SQLiteBlobTooBigException
+        // 先只读元数据与长度，缺失 SHA256 的老图再按 512KB 分块计算摘要。
+        val imageRows = mutableListOf<ImageBackfillRow>()
         db.rawQuery(
-            "SELECT i.ID, i.img, i.UID, i.PostOfficeUID, i.SHA256, i.UpdatedAt, i.PostOfficeID " +
+            "SELECT i.ID, i.UID, i.PostOfficeUID, i.SHA256, i.UpdatedAt, i.PostOfficeID, length(i.img) " +
                 "FROM Image i", null
         ).use { c ->
             while (c.moveToNext()) {
-                val bytes = c.getBlob(1)
-                val sha = c.getString(4) ?: bytes?.let { sha256(it) }
-                val uid = c.getString(2) ?: uuid()
-                val officeUid = c.getString(3) ?: officeUids[c.getLong(6)]
-                val updated = c.getString(5) ?: now
-                db.execSQL(
-                    "UPDATE Image SET UID=?, PostOfficeUID=?, SHA256=?, UpdatedAt=? WHERE ID=?",
-                    arrayOf(uid, officeUid, sha, updated, c.getLong(0))
+                imageRows.add(
+                    ImageBackfillRow(
+                        id = c.getLong(0),
+                        uid = c.getString(1),
+                        officeUid = c.getString(2),
+                        sha = c.getString(3),
+                        updated = c.getString(4),
+                        officeId = c.getLong(5),
+                        blobLength = if (c.isNull(6)) 0L else c.getLong(6)
+                    )
                 )
             }
         }
+        imageRows.forEach { row ->
+            val uid = row.uid ?: uuid()
+            val officeUid = row.officeUid ?: officeUids[row.officeId]
+            val sha = row.sha?.takeIf { it.isNotBlank() }
+                ?: if (row.blobLength > 0L) blobSha256(db, row.id, row.blobLength) else null
+            val updated = row.updated ?: now
+            db.execSQL(
+                "UPDATE Image SET UID=?, PostOfficeUID=?, SHA256=?, UpdatedAt=? WHERE ID=?",
+                arrayOf(uid, officeUid, sha, updated, row.id)
+            )
+        }
         backfillSchedules(db, now)
         purgeExcludedProvinces(db, now)
+    }
+
+    private data class ImageBackfillRow(
+        val id: Long,
+        val uid: String?,
+        val officeUid: String?,
+        val sha: String?,
+        val updated: String?,
+        val officeId: Long,
+        val blobLength: Long
+    )
+
+    /** 分块读取 img 计算 SHA-256，避免单行 BLOB 超过 CursorWindow 限制导致闪退。 */
+    private fun blobSha256(db: SQLiteDatabase, id: Long, length: Long): String? {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val chunkSize = 512 * 1024
+        var offset = 1L
+        while (offset <= length) {
+            val size = minOf(chunkSize.toLong(), length - offset + 1).toInt()
+            var ok = false
+            db.rawQuery(
+                "SELECT substr(img, ?, ?) FROM Image WHERE ID=?",
+                arrayOf(offset.toString(), size.toString(), id.toString())
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    val part = c.getBlob(0)
+                    if (part != null) {
+                        digest.update(part)
+                        ok = true
+                    }
+                }
+            }
+            if (!ok) return null
+            offset += size
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     /** 港澳台不属于中国邮政网点范围：旧库残留软删除（保留同步墓碑）并清空戳图大字段。 */

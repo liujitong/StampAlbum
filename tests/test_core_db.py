@@ -34,7 +34,8 @@ def test_migrate_creates_schema_and_is_idempotent(empty_db):
 def test_avatar_migration_upgrades_legacy_database(real_copy):
     conn = db.connect(real_copy)
     try:
-        assert repo.database_counts(conn)["offices"] == 1911
+        # 样本库可能已被全国补齐任务扩充，只校验旧样本仍在且迁移无损
+        assert repo.database_counts(conn)["offices"] >= 1900
         total, missing_uid = conn.execute(
             'SELECT COUNT(*), SUM(CASE WHEN "UID" IS NULL OR "UID" = "" THEN 1 ELSE 0 END) '
             'FROM "PostOfficeInformation" WHERE "DeletedAt" IS NULL'

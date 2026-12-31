@@ -200,7 +200,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "3.2.6")
+                put("app_version", "3.2.7")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")
@@ -325,8 +325,12 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                         )
                     }
                 }
-                val natural = localOffices.values.filter { it.deletedAt == null }
-                    .associateBy { listOf(it.province, it.city, it.county, it.sitename).joinToString("|") }
+                fun naturalKeyOf(p: String?, c: String?, co: String?, n: String?) =
+                    listOf(p, c, co, n).joinToString("|") { (it ?: "").trim() }
+                val natural = mutableMapOf<String, CursorData>()
+                localOffices.values.filter { it.deletedAt == null }
+                    .forEach { natural.putIfAbsent(naturalKeyOf(it.province, it.city, it.county, it.sitename), it) }
+                val officeAlias = mutableMapOf<String, String>()
                 val officeMap = localOffices.mapValues { it.value.id }.toMutableMap()
 
                 offices.forEach { item ->
@@ -334,16 +338,25 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                         report.offices.skipped++
                         return@forEach
                     }
+                    val key = naturalKeyOf(item.text("province"), item.text("city"), item.text("county"), item.text("sitename"))
                     var uid = item.text("uid") ?: ""
+                    val localBefore = localOffices[uid]
+                    if (localBefore == null && item.text("deleted_at").isNullOrBlank()) {
+                        val matched = natural[key]
+                        if (matched != null && matched.uid != uid) {
+                            if (uid.isNotBlank()) officeAlias[uid] = matched.uid
+                            uid = matched.uid
+                            item.put("uid", uid)
+                        }
+                    }
                     if (uid.isBlank()) {
-                        val key = listOf(item.text("province"), item.text("city"), item.text("county"), item.text("sitename")).joinToString("|")
                         val matched = natural[key]
                         if (matched != null) uid = matched.uid
                         else if (!item.text("deleted_at").isNullOrBlank()) { report.offices.skipped++; return@forEach }
                         else uid = StampDb.uuid()
                     }
                     val incomingTs = ts(item.text("updated_at"))
-                    val local = localOffices[uid]
+                    val local = localBefore ?: localOffices[uid] ?: natural[key]?.takeIf { it.uid == uid }
                     if (local != null) {
                         val localTs = ts(local.updatedAt)
                         val incoming = OfficeValues.from(item)
@@ -390,7 +403,8 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                     }
                 }
                 postmarks.forEach { item ->
-                    val officeId = officeMap[item.text("office_uid") ?: ""] ?: run { report.postmarks.skipped++; return@forEach }
+                    val officeUid = officeAlias[item.text("office_uid") ?: ""] ?: (item.text("office_uid") ?: "")
+                    val officeId = officeMap[officeUid] ?: run { report.postmarks.skipped++; return@forEach }
                     val uid = item.text("uid")
                     val local = (uid?.let { localPm[it] }) ?: pmByOffice[officeId]
                     val incomingTs = ts(item.text("updated_at"))
@@ -413,7 +427,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                                 if (item.has("jing_cards") && !item.isNull("jing_cards")) put("JingCards", item.text("jing_cards") ?: "")
                                 put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
                                 put("UpdatedAt", incomingTs); put("DeletedAt", item.text("deleted_at"))
-                                put("PostOfficeUID", item.text("office_uid"))
+                                put("PostOfficeUID", officeUid)
                                 if (local.uid == null && uid != null) put("UID", uid)
                             }
                             db.update("Postmark", values, "PostOfficeID=?", arrayOf(officeId.toString()))
@@ -428,7 +442,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                             put("JingInformation", item.text("jing_information"))
                             put("JingCards", item.text("jing_cards") ?: "")
                             put("Update_time", item.text("update_time") ?: LocalDate.now().toString())
-                            put("UID", uid ?: StampDb.uuid()); put("PostOfficeUID", item.text("office_uid")); put("UpdatedAt", incomingTs)
+                            put("UID", uid ?: StampDb.uuid()); put("PostOfficeUID", officeUid); put("UpdatedAt", incomingTs)
                         }
                         db.insertWithOnConflict("Postmark", null, values, android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE)
                         report.postmarks.added++
@@ -444,7 +458,8 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 }
                 images.forEachIndexed { index, item ->
                     progress("正在合并戳图", index + 1, maxOf(images.size, 1))
-                    val officeId = officeMap[item.text("office_uid") ?: ""] ?: run { report.images.skipped++; return@forEachIndexed }
+                    val officeUid = officeAlias[item.text("office_uid") ?: ""] ?: (item.text("office_uid") ?: "")
+                    val officeId = officeMap[officeUid] ?: run { report.images.skipped++; return@forEachIndexed }
                     val uid = item.text("uid") ?: run { report.images.skipped++; return@forEachIndexed }
                     val local = localImages[uid]
                     val incomingTs = ts(item.text("updated_at"))
@@ -465,7 +480,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                                     val values = ContentValues().apply {
                                         put("img", bytes); put("SHA256", sha256(bytes))
                                         put("UpdatedAt", incomingTs); putNull("DeletedAt")
-                                        put("PostOfficeID", officeId); put("PostOfficeUID", item.text("office_uid"))
+                                        put("PostOfficeID", officeId); put("PostOfficeUID", officeUid)
                                         if (incomingName != null) put("Name", incomingName)
                                     }
                                     db.update("Image", values, "ID=?", arrayOf(local.id.toString()))
@@ -486,7 +501,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                         }
                         val values = ContentValues().apply {
                             put("PostOfficeID", officeId); put("img", bytes); put("UID", uid)
-                            put("PostOfficeUID", item.text("office_uid")); put("SHA256", sha256(bytes))
+                            put("PostOfficeUID", officeUid); put("SHA256", sha256(bytes))
                             put("UpdatedAt", incomingTs)
                             if (incomingName != null) put("Name", incomingName) else putNull("Name")
                         }

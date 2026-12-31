@@ -24,6 +24,20 @@ from . import regions, schedule
 
 SCHEMA_VERSION = 5
 
+
+def stable_uid(kind: str, *parts: str) -> str:
+    """跨设备确定性 UID：同一官网页在 PC / 安卓独立补齐后得到相同 UID，避免同步重复。"""
+    raw = "stampalbum:" + kind + ":v1|" + "|".join((p or "").strip() for p in parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def stable_office_uid(province: str, city: str, county: str, sitename: str) -> str:
+    return stable_uid("office", province, city, county, sitename)
+
+
+def stable_postmark_uid(office_uid: str) -> str:
+    return stable_uid("postmark", office_uid)
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS "PostOfficeInformation" (
     "ID" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,

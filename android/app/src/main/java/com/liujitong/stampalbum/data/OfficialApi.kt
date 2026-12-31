@@ -277,7 +277,7 @@ object OfficialApi {
                 } else {
                     stats.added++
                     if (dryRun) continue
-                    val uid = StampDb.uuid()
+                    val uid = StampDb.stableOfficeUid(f.province, f.city, f.county, f.sitename)
                     val cv = ContentValues().apply {
                         put("Province", f.province); put("City", f.city); put("County", f.county)
                         put("Sitename", f.sitename); put("ZipCode", f.zipcode.ifBlank { null })
@@ -293,7 +293,7 @@ object OfficialApi {
                     val newId = db.insert("PostOfficeInformation", null, cv)
                     val pm = ContentValues().apply {
                         put("PostOfficeID", newId); put("Status_ri", 0); put("Status_jing", 0)
-                        put("Update_time", today); put("UID", StampDb.uuid()); put("PostOfficeUID", uid); put("UpdatedAt", now)
+                        put("Update_time", today); put("UID", StampDb.stablePostmarkUid(uid)); put("PostOfficeUID", uid); put("UpdatedAt", now)
                     }
                     db.insertWithOnConflict("Postmark", null, pm, SQLiteDatabase.CONFLICT_REPLACE)
                 }

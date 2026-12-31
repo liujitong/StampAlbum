@@ -28,14 +28,14 @@ from urllib.parse import urlparse
 from . import regions, repo
 from .config import APP_VERSION
 from . import schedule
-from .db import connect, device_id, device_name, get_meta, set_meta, utc_now
+from .db import connect, device_id, device_name, get_meta, set_meta, utc_now, stable_office_uid
 
 PROTOCOL_VERSION = 2
 DEFAULT_PORT = 8765
 DISCOVERY_PORT = 8766
 DISCOVERY_MAGIC = b"STAMPALBUM_DISCOVER_V2"
 TOKEN_TTL_SECONDS = 12 * 3600
-MAX_APPLY_BODY = 16 * 1024 * 1024
+MAX_APPLY_BODY = 64 * 1024 * 1024  # 首次全量对齐可能携带数万条网点/跑戳更新，留足余量
 MAX_IMAGE_BODY = 60 * 1024 * 1024
 MAX_HANDSHAKE_BODY = 8192
 PIN_MAX_FAILURES = 5
@@ -180,7 +180,10 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
         natural = {}
         for row in office_by_uid.values():
             if not row["DeletedAt"]:
-                natural[(row["Province"], row["City"], row["County"], row["Sitename"])] = row["UID"]
+                key = tuple((row[k] or "").strip() for k in ("Province", "City", "County", "Sitename"))
+                natural.setdefault(key, row["UID"])
+        # 旧版两端独立补齐全国时 UID 为随机值，同一网点 UID 不同；按自然键把来件 UID 归并到本地 UID
+        office_uid_alias = {}
         now = utc_now()
         today = date.today().isoformat()
 
@@ -195,9 +198,17 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                         "phone", "time", "site_suffix", "open_hours"):
                 item[key] = _sanitize_text(item.get(key), 300)
             uid = str(raw.get("uid") or "")
+            nkey = (item["province"], item["city"], item["county"], item["sitename"])
+            local = office_by_uid.get(uid) if uid else None
+            if local is None and not item.get("deleted_at") and all(nkey):
+                canonical = natural.get(nkey)
+                if canonical and canonical != uid:
+                    if uid:
+                        office_uid_alias[uid] = canonical
+                    uid = canonical
+                    local = office_by_uid.get(uid)
             if not uid:
-                key = (item["province"], item["city"], item["county"], item["sitename"])
-                uid = natural.get(key) or ""
+                uid = natural.get(nkey) or ""
                 if not uid and not item.get("deleted_at"):
                     uid = uuid.uuid4().hex
             if not uid:
@@ -258,6 +269,8 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                     'SELECT * FROM "PostOfficeInformation" WHERE "ID" = ?', (cursor.lastrowid,)
                 ).fetchone()
                 stats["offices"]["added"] += 1
+            if not item.get("deleted_at") and all(nkey):
+                natural.setdefault(nkey, uid)
 
         pm_by_uid = {}
         pm_by_office = {}
@@ -270,6 +283,7 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
             if not isinstance(raw, dict):
                 continue
             office_uid = str(raw.get("office_uid") or "")
+            office_uid = office_uid_alias.get(office_uid, office_uid)
             office = office_by_uid.get(office_uid)
             if not office:
                 stats["postmarks"]["skipped"] += 1
@@ -847,6 +861,8 @@ def _make_handler(server_obj: LanServer):
                 if path == "/api/snapshot":
                     if not self._require_auth():
                         return
+                    client = self._client_ip()
+                    server_obj._emit(f"手机 {client} 请求快照，正在打包…")
                     conn = connect(server_obj.db_path)
                     try:
                         version = data_version(conn)
@@ -856,11 +872,15 @@ def _make_handler(server_obj: LanServer):
                             self.send_header("ETag", etag)
                             self.send_header("Content-Length", "0")
                             self.end_headers()
+                            server_obj._emit(f"快照无变化，已通知 {client} 直接增量同步")
                             return
                         payload = build_snapshot(conn, include_images=True)
                     finally:
                         conn.close()
                     self._json(200, payload, gzip_ok=True, extra={"ETag": etag})
+                    server_obj._emit(
+                        f"快照已发送给 {client}：网点 {len(payload.get('offices') or [])} / "
+                        f"跑戳 {len(payload.get('postmarks') or [])} / 戳图 {len(payload.get('images') or [])}")
                     return
                 if path.startswith("/api/image/"):
                     if not self._require_auth():
@@ -926,9 +946,11 @@ def _make_handler(server_obj: LanServer):
                     except ValueError as exc:
                         self._error(400, str(exc))
                         return
+                    images_stats = stats.get("images") or {}
                     server_obj._emit(f"收到 {self._client_ip()} 的同步数据："
                                      f"网点 +{stats['offices']['added']}/~{stats['offices']['updated']}，"
-                                     f"跑戳 +{stats['postmarks']['added']}/~{stats['postmarks']['updated']}")
+                                     f"跑戳 +{stats['postmarks']['added']}/~{stats['postmarks']['updated']}，"
+                                     f"戳图 +{images_stats.get('added', 0)}")
                     self._json(200, {"ok": True, "stats": stats})
                     return
                 if path == "/api/image":

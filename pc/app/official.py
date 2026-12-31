@@ -24,7 +24,7 @@ from typing import Callable, Optional
 import requests
 
 from . import regions, schedule
-from .db import connect, get_meta, set_meta, utc_now
+from .db import connect, get_meta, set_meta, utc_now, stable_office_uid, stable_postmark_uid
 
 API_URL = "https://iframe.chinapost.com.cn/api/institutionalsite/findlist.do"
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -300,7 +300,7 @@ def apply_items_to_db(db_path: str, items: list[dict], mode: str = "smart", dry_
                 stats["added"] += 1
                 if dry_run:
                     continue
-                uid = uuid.uuid4().hex
+                uid = stable_office_uid(f["province"], f["city"], f["county"], f["sitename"])
                 day_columns = ", ".join(f'"{column}"' for column in schedule.DAY_COLUMNS)
                 day_marks = ", ".join("?" for _ in schedule.DAY_COLUMNS)
                 cursor = conn.execute(
@@ -320,7 +320,7 @@ def apply_items_to_db(db_path: str, items: list[dict], mode: str = "smart", dry_
                     'INSERT OR REPLACE INTO "Postmark" '
                     '("PostOfficeID", "Status_ri", "Status_jing", "Update_time", "UID", "PostOfficeUID", "UpdatedAt") '
                     'VALUES (?, 0, 0, ?, ?, ?, ?)',
-                    (new_id, today, uuid.uuid4().hex, uid, now),
+                    (new_id, today, stable_postmark_uid(uid), uid, now),
                 )
         if mode == "full" and items:
             for row in by_key.values():

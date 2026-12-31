@@ -320,7 +320,9 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
         natural = {}
         for row in local_offices.values():
             if not row["DeletedAt"]:
-                natural[(row["Province"], row["City"], row["County"], row["Sitename"])] = row
+                key = tuple((row[k] or "").strip() for k in ("Province", "City", "County", "Sitename"))
+                natural.setdefault(key, row)
+        office_alias = {}
         office_map: dict[str, int] = {uid: row["ID"] for uid, row in local_offices.items()}
 
         with zipfile.ZipFile(zip_path) as zf:
@@ -333,9 +335,9 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                 if not item.get("deleted_at") and regions.is_excluded_province(item.get("province")):
                     report["offices"]["skipped"] += 1
                     continue
+                key = tuple((item.get(k) or "").strip() for k in ("province", "city", "county", "sitename"))
                 uid = item.get("uid") or ""
                 if not uid:
-                    key = (item.get("province"), item.get("city"), item.get("county"), item.get("sitename"))
                     matched = natural.get(key)
                     if matched:
                         uid = matched["UID"]
@@ -347,6 +349,15 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                         uid = uuid.uuid4().hex
                         item["uid"] = uid
                 local = local_offices.get(uid)
+                if local is None and not item.get("deleted_at"):
+                    matched = natural.get(key)
+                    if matched and matched["UID"] != uid:
+                        if uid:
+                            office_alias[uid] = matched["UID"]
+                        uid = matched["UID"]
+                        item["uid"] = uid
+                        local = matched
+                        office_map[uid] = matched["ID"]
                 incoming_ts = _ts(item.get("updated_at"))
                 if local is not None:
                     local_ts = _ts(local["UpdatedAt"])
@@ -401,11 +412,14 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                     )
                     office_map[uid] = cursor.lastrowid
                     report["offices"]["added"] += 1
+                if not item.get("deleted_at") and all(key):
+                    natural.setdefault(key, {"UID": uid, "ID": office_map.get(uid), "DeletedAt": None})
 
             local_pm = {r["UID"]: r for r in conn.execute('SELECT * FROM "Postmark"').fetchall() if r["UID"]}
             pm_by_office = {r["PostOfficeID"]: r for r in conn.execute('SELECT * FROM "Postmark"').fetchall()}
             for item in postmarks:
                 office_uid = item.get("office_uid") or ""
+                office_uid = office_alias.get(office_uid, office_uid)
                 office_id = office_map.get(office_uid)
                 if not office_id:
                     report["postmarks"]["skipped"] += 1
@@ -452,6 +466,7 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
                 if progress and (index % 3 == 0 or index == total):
                     progress("正在合并戳图", index, max(total, 1))
                 office_uid = item.get("office_uid") or ""
+                office_uid = office_alias.get(office_uid, office_uid)
                 office_id = office_map.get(office_uid)
                 if not office_id:
                     report["images"]["skipped"] += 1

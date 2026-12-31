@@ -262,3 +262,39 @@ def test_trusted_device_resume_after_restart_and_clear(seeded_db):
         assert repin[0] == 200 and repin[1].get("device_secret")
     finally:
         srv2.stop()
+
+
+def test_apply_natural_key_merges_legacy_random_uids(seeded_db):
+    """旧版两端独立补齐全国产生不同随机 UID 时，同步应按自然键归并而非插入重复网点。"""
+    conn = db.connect(seeded_db)
+    row = conn.execute('SELECT * FROM PostOfficeInformation WHERE Sitename=?', ("公园邮政所",)).fetchone()
+    local_uid = row["UID"]
+    office_count = conn.execute('SELECT COUNT(*) FROM PostOfficeInformation').fetchone()[0]
+    ts = "2099-01-01T00:00:00.000Z"
+    payload = {
+        "device_id": "legacy-phone",
+        "offices": [{
+            "uid": "legacy_random_uid_0001", "province": row["Province"], "city": row["City"],
+            "county": row["County"], "sitename": row["Sitename"], "zipcode": "330001",
+            "jinrong": "是", "address": "合并测试路 1 号", "phone": "0791-1234567",
+            "time": "周一营业；周二营业；周三营业；周四营业；周五营业；周六营业；周日不营业",
+            "site_suffix": "支局", "update_time": "2099-01-01", "updated_at": ts,
+            "deleted_at": None, "open_days": [1, 1, 1, 1, 1, 1, 0], "open_hours": "08:30-17:00",
+            "favorite": 1,
+        }],
+        "postmarks": [{
+            "uid": "legacy_pm_uid_0001", "office_uid": "legacy_random_uid_0001",
+            "status_ri": 1, "status_jing": 1, "note": "自然键合并", "jing_information": "测试景戳",
+            "jing_cards": "", "update_time": "2099-01-01", "updated_at": ts, "deleted_at": None,
+        }],
+        "images": [],
+    }
+    stats = lan.apply_payload(seeded_db, payload, server_device="pc-device")
+    assert stats["offices"]["added"] == 0 and stats["offices"]["updated"] == 1
+    assert conn.execute('SELECT COUNT(*) FROM PostOfficeInformation').fetchone()[0] == office_count
+    merged = conn.execute('SELECT * FROM PostOfficeInformation WHERE ID=?', (row["ID"],)).fetchone()
+    assert merged["UID"] == local_uid and merged["Address"] == "合并测试路 1 号"
+    pm = conn.execute('SELECT * FROM Postmark WHERE PostOfficeID=?', (row["ID"],)).fetchone()
+    assert pm["PostOfficeUID"] == local_uid and pm["Status_ri"] == 1 and pm["Note"] == "自然键合并"
+    assert conn.execute('SELECT COUNT(*) FROM Postmark').fetchone()[0] == office_count
+    conn.close()
