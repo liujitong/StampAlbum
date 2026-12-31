@@ -122,10 +122,14 @@ class MainWindow(FluentWindow):
 
     # ------------------------------------------------------------ 主题
     def on_theme_changed(self) -> None:
+        current = self.stackedWidget.currentWidget()
         for page in self.pages.values():
             try:
-                if hasattr(page, "on_theme_changed"):
+                if page is current and hasattr(page, "on_theme_changed"):
                     page.on_theme_changed()
+                else:
+                    # 隐藏页只重绘，不重算整库统计；切换过去时 navigate 会刷新。
+                    page.update()
             except Exception:
                 pass
         self.update()

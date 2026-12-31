@@ -1,7 +1,7 @@
 """成就中心：等级总览、分类/档位/状态筛选、成就墙与“差一点解锁”推荐。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QScrollArea, QSizePolicy,
                                QVBoxLayout, QWidget)
 from qfluentwidgets import (BodyLabel, CaptionLabel, ComboBox, FlowLayout, StrongBodyLabel)
@@ -141,8 +141,13 @@ class AchievementsPage(QWidget):
         self.body.addWidget(self.wall_empty)
 
         self._summary: dict = {"items": []}
-        safe_connect(self.ctx.data_changed, self.refresh, "成就中心")
-        self.refresh()
+        safe_connect(self.ctx.data_changed, self._on_data_changed, "成就中心")
+        QTimer.singleShot(0, self._on_data_changed)
+
+    def _on_data_changed(self):
+        """只在成就页可见时重算；隐藏时保持惰性，导航进入时会刷新。"""
+        if self.isVisible():
+            self.refresh()
 
     def _clear_layout(self, layout):
         # FlowLayout.takeAt 直接返回 QWidget，必须用兼容两种返回类型的清理函数

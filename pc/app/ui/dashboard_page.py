@@ -206,7 +206,12 @@ class DashboardPage(QWidget):
         self.layout_main.addLayout(bottom_row)
         self.layout_main.addStretch(1)
 
-        widgets.safe_connect(self.ctx.data_changed, self.refresh, "工作台")
+        widgets.safe_connect(self.ctx.data_changed, self._on_data_changed, "工作台")
+
+    def _on_data_changed(self) -> None:
+        """隐藏页面不参与写库后的即时重算，切回时由导航统一刷新。"""
+        if self.isVisible():
+            self.refresh()
 
     def _pal(self, key: str) -> str:
         from . import theme

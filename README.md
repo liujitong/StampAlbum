@@ -1,12 +1,21 @@
-# 邮戳集邮册（StampAlbum）v3.2.5
+# 邮戳集邮册（StampAlbum）v3.2.6
 
-集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.5 按中国邮政范围仅保留**中国大陆 31 个省级行政区**，删除港澳台区划与旧库残留；全新数据库、缺少任一省份或旧版首次升级时，启动后自动在后台按「仅新增」补齐全国 31 省网点记录（不覆盖已有跑戳、图片与手工资料，失败自动重试）；PC schema v5 / 安卓数据库 v5 无损迁移；v3.2.4 已修复 Windows 深色系统下 PC 浅色界面「内部又黑又白」并统一原生数据控件样式。
+集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.6 修复 PC 端保存/写库卡顿：隐藏页面不再随每次写入同步重算、网点详情不再重复解码大图、统计改查轻量 `ImageMeta` 索引表，真实 54,687 网点库上单次保存全链路约 5.3 秒降至约 0.14 秒、启动约 4.9 秒降至约 1.3 秒，数据库 schema 保持 v5 无需迁移。v3.2.5 已按中国邮政范围仅保留**中国大陆 31 个省级行政区**，删除港澳台区划与旧库残留；全新数据库、缺少任一省份或旧版首次升级时，启动后自动在后台按「仅新增」补齐全国 31 省网点记录（不覆盖已有跑戳、图片与手工资料，失败自动重试）。
 
 - **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
 - **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
 - **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / ImageMeta / SyncLog；数据库 schema v5，旧 v3/v3.1/v4 库启动时自动备份并无损升级
 - **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图 + 长期信任免配对码），双端互通；营业日程、营业时间、风景戳/文化日戳条目及关联图片（按 `Image.UID`）、图片自定义名称全部随同步传播
 - **应用更新**：PC 与安卓内置更新模块，从 GitHub / Gitee Release 发现新版本、下载并校验 SHA-256，PC 自替换重启、安卓调起系统安装
+
+## v3.2.6 亮点（详见 [docs/release-notes-v3.2.6.md](docs/release-notes-v3.2.6.md) 与 [docs/v3.2.6-test-report.md](docs/v3.2.6-test-report.md)）
+
+| 方向 | 落地 |
+| --- | --- |
+| 写库卡顿根因与修复 | 真实库批量新增 45,000 条仅 2.96 秒（15,180 条/秒），瓶颈是保存后同步重算全部隐藏页面（4.61 秒）与详情重复解码 5 张戳图（0.70 秒）。隐藏页改为可见时才刷新，主题切换只重绘当前页；详情刷新屏蔽重复选区信号，缩略图用 512 项 LRU 缓存 + `QImageReader` 解码降采样 |
+| 实测收益 | 保存单条跑戳全链路约 **5.3 秒 → 0.14 秒**；主窗口启动 **4.90 秒 → 1.26 秒**；统计中心 **1.57 → 0.93 秒**、成就中心 **1.18 → 0.46 秒**、工作台 **1.38 → 0.67 秒**；成就命名戳图查询 **0.496 → 0.001 秒** |
+| 兼容与无损 | 数据库 schema 保持 v5，旧库直接可用；不改同步包与局域网协议；真实 `Post.db` 未改动，仅在副本上做基准与冒烟 |
+| 测试与发布 | PC pytest **78 项全部通过**（新增 2 项性能回归）；安卓 JVM 单测 **25 项全部通过**（`versionCode = 11`）；打包版隔离副本启动 15 秒响应正常、`crash.log` 0 字节；PC / 安卓版本 **3.2.6**；部署 `集邮管理系统-v3.2.6.exe` 并删除旧版 |
 
 ## v3.2.5 亮点（详见 [docs/release-notes-v3.2.5.md](docs/release-notes-v3.2.5.md) 与 [docs/v3.2.5-test-report.md](docs/v3.2.5-test-report.md)）
 
@@ -111,7 +120,7 @@
 打包 exe（已内置 `china_regions.json`）：
 
     python pc/build.py
-    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.5-PC.exe
+    # 输出 dist/邮戳集邮册.exe；发布资产重命名为 StampAlbum-3.2.6-PC.exe
     # 数据库 Post.db 放在 exe 同目录（或同目录 data/ 下）
 
 ## 快速开始（安卓）
@@ -154,13 +163,15 @@
 ## 应用程序内更新
 
 - 入口：PC「设置 → 应用更新」，安卓「设置 → 应用更新」；更新源可选自动（Gitee + GitHub）、仅 Gitee、仅 GitHub；支持打开设置/启动时自动检查。
-- Release 资产命名：`StampAlbum-3.2.5-PC.exe`、`StampAlbum-3.2.5-Android.apk`、`StampAlbum-3.2.5-Android-debug.apk`、`SHA256SUMS.txt`。
+- Release 资产命名：`StampAlbum-3.2.6-PC.exe`、`StampAlbum-3.2.6-Android.apk`、`StampAlbum-3.2.6-Android-debug.apk`、`SHA256SUMS.txt`。
 - 安全：只接受 HTTPS 资产链接；下载先写 `.part`，APK 检查 ZIP 文件头；Release 附带校验文件时强制比对 SHA-256，不匹配立即删除；PC 安装脚本做 PID 等待与重试并记录 `apply_update.log`；安卓通过 FileProvider 授权安装。
 - 发布：`scripts/publish_release.ps1` 可把 `dist/` 资产发布到 Gitee 与 GitHub Release。
 
 ## 目录文档
 
 - [docs/design-research.md](docs/design-research.md) — 界面、同步与并发调研
+- [docs/v3.2.6-test-report.md](docs/v3.2.6-test-report.md) — v3.2.6 测试总结
+- [docs/release-notes-v3.2.6.md](docs/release-notes-v3.2.6.md) — v3.2.6 Release 说明
 - [docs/v3.2.5-test-report.md](docs/v3.2.5-test-report.md) — v3.2.5 测试总结
 - [docs/release-notes-v3.2.5.md](docs/release-notes-v3.2.5.md) — v3.2.5 Release 说明
 - [docs/v3.2.4-test-report.md](docs/v3.2.4-test-report.md) — v3.2.4 测试总结

@@ -98,7 +98,8 @@ def _collect_metrics(conn) -> dict:
     m["completed"] = row["completed"] or 0
     m["partial"] = row["partial"] or 0
     m["named_images"] = conn.execute(
-        '''SELECT COUNT(*) FROM "Image" img JOIN "PostOfficeInformation" p ON p."ID" = img."PostOfficeID"
+        '''SELECT COUNT(*) FROM "ImageMeta" img
+           JOIN "PostOfficeInformation" p ON p."UID" = img."PostOfficeUID"
            WHERE p."DeletedAt" IS NULL AND (img."DeletedAt" IS NULL OR img."DeletedAt" = '')
              AND TRIM(COALESCE(img."Name",'')) != '' '''
     ).fetchone()[0] or 0
@@ -108,7 +109,9 @@ def _collect_metrics(conn) -> dict:
         for jr in conn.execute(
             '''SELECT pm."JingInformation", pm."JingCards" FROM "Postmark" pm
                JOIN "PostOfficeInformation" p ON p."ID" = pm."PostOfficeID"
-               WHERE p."DeletedAt" IS NULL AND pm."DeletedAt" IS NULL'''
+               WHERE p."DeletedAt" IS NULL AND pm."DeletedAt" IS NULL
+                 AND (TRIM(COALESCE(pm."JingInformation",'')) != ''
+                      OR TRIM(COALESCE(pm."JingCards",'')) != '')'''
         ):
             scene_names.update(scenes.scene_names(jr["JingInformation"], jr["JingCards"]))
             named_cards += scenes.named_card_count(jr["JingInformation"], jr["JingCards"])

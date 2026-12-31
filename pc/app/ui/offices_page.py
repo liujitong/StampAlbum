@@ -1,12 +1,14 @@
 """网点管理：搜索/筛选/排序、详情侧栏、周营业日程、跑戳与景图戳卡命名、戳图命名。"""
 from __future__ import annotations
 
+import hashlib
 import io
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFormLayout, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QHeaderView,
                                QInputDialog, QLabel, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
@@ -20,6 +22,51 @@ from ..context import AppContext
 from . import theme, widgets
 from .dialogs import AddOfficeDialog, ImageViewerDialog
 from .widgets import EmptyState, PageHeader, PillLabel, SurfaceCard, card_title
+
+
+_THUMB_CACHE: "OrderedDict[tuple, QPixmap]" = OrderedDict()
+_THUMB_CACHE_LIMIT = 512
+
+
+def _thumb_pixmap(image: dict, size: int) -> QPixmap:
+    """带 LRU 缓存的缩略图：避免每次保存/刷新重复解码大图并卡住界面。"""
+    data = image.get("data") or b""
+    if not data:
+        return QPixmap()
+    # 改名不改变图片内容，因此缓存键只与图片身份和内容指纹有关。
+    probe = data[:2048] + data[-2048:]
+    digest = hashlib.blake2b(probe, digest_size=12).hexdigest()
+    key = (image.get("uid") or "", image.get("id") or 0, size, len(data), digest)
+    cached = _THUMB_CACHE.get(key)
+    if cached is not None:
+        _THUMB_CACHE.move_to_end(key)
+        return cached
+    buffer = QBuffer()
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    buffer.setData(data)
+    reader = QImageReader(buffer)
+    reader.setAutoTransform(True)
+    source = reader.size()
+    if source.isValid() and source.width() > 0 and source.height() > 0:
+        target = source.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio)
+        if target.width() < source.width() or target.height() < source.height():
+            # JPEG 等格式可在解码阶段直接降采样，比整张大图解码后再缩放快很多。
+            reader.setScaledSize(target)
+    qimage = reader.read()
+    if qimage.isNull():
+        fallback = QPixmap()
+        fallback.loadFromData(data)
+        if fallback.isNull():
+            return QPixmap()
+        qimage = fallback.toImage()
+    if qimage.width() > size or qimage.height() > size:
+        qimage = qimage.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+    pixmap = QPixmap.fromImage(qimage)
+    _THUMB_CACHE[key] = pixmap
+    while len(_THUMB_CACHE) > _THUMB_CACHE_LIMIT:
+        _THUMB_CACHE.popitem(last=False)
+    return pixmap
 
 
 class ClickableLabel(QLabel):
@@ -231,12 +278,9 @@ class ImagePickerDialog(QDialog):
             btn = PushButton(f"#{idx}  {name}" + ("  ✓ 当前已选" if current else ""))
             btn.setMinimumHeight(72)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            pixmap = QPixmap()
-            pixmap.loadFromData(image.get("data") or b"")
+            pixmap = _thumb_pixmap(image, 56)
             if not pixmap.isNull():
-                thumb = pixmap.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation)
-                btn.setIcon(QIcon(thumb))
+                btn.setIcon(QIcon(pixmap))
                 btn.setIconSize(QSize(56, 56))
             btn.clicked.connect(lambda _=False, value=uid: self._choose(value))
             layout.addWidget(btn)
@@ -435,11 +479,8 @@ class SceneEditor(QWidget):
         short_name = name if len(name) <= 14 else name[:13] + "…"
         button.setText(f"对应戳卡图片：#{idx} {short_name}")
         button.setToolTip(f"对应戳卡图片：#{idx} {name}")
-        pixmap = QPixmap()
-        pixmap.loadFromData(image.get("data") or b"")
-        if not pixmap.isNull():
-            thumb = pixmap.scaled(30, 30, Qt.AspectRatioMode.KeepAspectRatio,
-                                  Qt.TransformationMode.SmoothTransformation)
+        thumb = _thumb_pixmap(image, 30)
+        if not thumb.isNull():
             button.setIcon(QIcon(thumb))
             button.setIconSize(QSize(30, 30))
         else:
@@ -833,10 +874,14 @@ class OfficesPage(QWidget):
         self.prev_btn.setEnabled(self.offset > 0)
         self.next_btn.setEnabled(self.offset + self.page_size < total)
         if self.current_id is not None:
-            for row_index, row in enumerate(rows):
-                if row["ID"] == self.current_id:
-                    self.table.selectRow(row_index)
-                    break
+            self.table.blockSignals(True)
+            try:
+                for row_index, row in enumerate(rows):
+                    if row["ID"] == self.current_id:
+                        self.table.selectRow(row_index)
+                        break
+            finally:
+                self.table.blockSignals(False)
         self._render_detail()
 
     def _on_cell_clicked(self, row: int, col: int) -> None:
@@ -863,21 +908,20 @@ class OfficesPage(QWidget):
             return
         rows = self.table.selectionModel().selectedRows()
         if not rows:
-            changed = self.current_id is not None
-            self.current_id = None
-            self._render_detail()
-            if changed:
+            if self.current_id is not None:
+                self.current_id = None
+                self._render_detail()
                 QTimer.singleShot(0, self._scroll_detail_top)
             return
         index = rows[0].row()
         if 0 <= index < len(self._rows):
             new_id = self._rows[index]["ID"]
-            changed = new_id != self.current_id
+            if new_id == self.current_id:
+                return
             self.current_id = new_id
             self._render_detail()
-            if changed:
-                # 切换网点时详情栏回到顶部，避免停在上一个网点的滚动位置（顶部卡片被截断）
-                QTimer.singleShot(0, self._scroll_detail_top)
+            # 切换网点时详情栏回到顶部，避免停在上一个网点的滚动位置（顶部卡片被截断）
+            QTimer.singleShot(0, self._scroll_detail_top)
 
     # ------------------------------------------------------------ 详情
     def _clear_detail(self) -> None:
@@ -1062,15 +1106,13 @@ class OfficesPage(QWidget):
                 tile_layout = QHBoxLayout(tile)
                 tile_layout.setContentsMargins(7, 7, 7, 7)
                 tile_layout.setSpacing(8)
-                pixmap = QPixmap()
-                pixmap.loadFromData(data)
                 thumb = ClickableLabel()
                 thumb.setFixedSize(58, 58)
                 thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 thumb.setStyleSheet(f"border:1px solid {pal['border']}; border-radius:8px; background:{pal['surface']};")
-                if not pixmap.isNull():
-                    thumb.setPixmap(pixmap.scaled(54, 54, Qt.AspectRatioMode.KeepAspectRatio,
-                                                  Qt.TransformationMode.SmoothTransformation))
+                thumb_pixmap = _thumb_pixmap(entry, 54)
+                if not thumb_pixmap.isNull():
+                    thumb.setPixmap(thumb_pixmap)
                 thumb.setToolTip(f"{caption.card_name}\n{caption.office_name}\n{caption.region}\n点击查看大图 · 右键删除")
                 thumb.clicked.connect(lambda i=idx: self._open_viewer(i))
                 thumb.rightClicked.connect(lambda i=image_id: self._delete_image(i))

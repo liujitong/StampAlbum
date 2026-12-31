@@ -360,3 +360,78 @@ def test_dialog_helpers(qapp):
     from app.ui import dialogs
     pixmap = dialogs.make_qr_pixmap("stampalbum://pair?host=127.0.0.1&port=8765&pin=123456")
     assert pixmap is None or not pixmap.isNull()
+
+
+def test_hidden_pages_skip_refresh_on_data_changed_and_theme(window, qapp, monkeypatch):
+    """回归：写库后只刷新可见页，隐藏的统计/成就/工作台不能阻塞保存操作。"""
+    window.navigate("offices")
+    qapp.processEvents()
+    calls = {key: 0 for key in ("dashboard", "stats", "achievements", "sync")}
+    for key in calls:
+        page = window.pages[key]
+        original = page.refresh
+
+        def make_wrapper(name, fn):
+            def wrapped():
+                calls[name] += 1
+                return fn()
+            return wrapped
+
+        monkeypatch.setattr(page, "refresh", make_wrapper(key, original))
+
+    window.ctx.notify_data_changed()
+    qapp.processEvents()
+    assert calls == {"dashboard": 0, "stats": 0, "achievements": 0, "sync": 0}
+
+    # 切换主题时隐藏页只重绘，不重算整库统计
+    window.on_theme_changed()
+    qapp.processEvents()
+    assert calls["dashboard"] == 0 and calls["stats"] == 0 and calls["achievements"] == 0
+
+    # 可见页仍会正常响应数据变更
+    window.navigate("dashboard")
+    qapp.processEvents()
+    assert calls["dashboard"] == 1
+    window.ctx.notify_data_changed()
+    qapp.processEvents()
+    assert calls["dashboard"] == 2
+    assert calls["stats"] == 0 and calls["achievements"] == 0
+
+    # 切到统计页时加载一次，此后可见状态下继续响应
+    window.navigate("stats")
+    qapp.processEvents()
+    assert calls["stats"] == 1
+    window.ctx.notify_data_changed()
+    qapp.processEvents()
+    assert calls["stats"] == 2
+    assert calls["achievements"] == 0
+
+
+def test_thumbnail_cache_and_single_detail_render(window, qapp, monkeypatch):
+    """回归：保存后的详情刷新必须单次渲染并复用缩略图缓存，避免重复解码大图。"""
+    from app.ui import offices_page as offices_ui
+
+    window.navigate("offices")
+    qapp.processEvents()
+    page = window.pages["offices"]
+    page.table.selectRow(0)
+    qapp.processEvents()
+    assert page.current_id is not None and page._images
+    entry = page._images[0]
+    first = offices_ui._thumb_pixmap(entry, 54)
+    second = offices_ui._thumb_pixmap(entry, 54)
+    assert not first.isNull()
+    assert first is second
+    assert offices_ui._thumb_pixmap({"data": b"not-an-image"}, 54).isNull()
+
+    calls = {"count": 0}
+    original = page._render_detail
+
+    def counted():
+        calls["count"] += 1
+        return original()
+
+    monkeypatch.setattr(page, "_render_detail", counted)
+    page.refresh()
+    qapp.processEvents()
+    assert calls["count"] == 1

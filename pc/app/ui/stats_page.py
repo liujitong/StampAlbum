@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 from datetime import datetime
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
                                QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from qfluentwidgets import BodyLabel, CaptionLabel, ComboBox, FluentIcon, Pivot, PushButton, StrongBodyLabel
@@ -164,8 +164,13 @@ class StatsPage(QWidget):
         self.pivot.currentItemChanged.connect(lambda _: self._on_tab_changed())
         self._current_key = "日戳统计"
         self._rows_data: list[list[str]] = []
-        widgets.safe_connect(self.ctx.data_changed, self.refresh, "统计中心")
-        self.refresh()
+        widgets.safe_connect(self.ctx.data_changed, self._on_data_changed, "统计中心")
+        QTimer.singleShot(0, self._on_data_changed)
+
+    def _on_data_changed(self):
+        """只在统计页可见时重算；隐藏时保持惰性，导航进入时会刷新。"""
+        if self.isVisible():
+            self.refresh()
 
     def _on_tab_changed(self):
         self._current_key = self.pivot.currentRouteKey() or "日戳统计"

@@ -111,8 +111,12 @@ class SyncPage(QWidget):
         self._lan_timer.setInterval(1500)
         self._lan_timer.timeout.connect(self._refresh_lan_status)
         self._lan_timer.start()
-        widgets.safe_connect(self.ctx.data_changed, self.refresh, "数据同步")
-        QTimer.singleShot(0, self.refresh)
+        widgets.safe_connect(self.ctx.data_changed, self._on_data_changed, "数据同步")
+        QTimer.singleShot(0, self._on_data_changed)
+
+    def _on_data_changed(self) -> None:
+        if self.isVisible():
+            self.refresh()
 
     # ============================================================ 设备卡
     def refresh(self) -> None:
