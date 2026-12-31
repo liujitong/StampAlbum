@@ -56,6 +56,9 @@ def sign_body(token: str, body: bytes) -> str:
 def _sanitize_text(value, max_len: int = 500):
     if value is None:
         return None
+    if isinstance(value, str) and value.strip().lower() == "null":
+        # 旧版安卓 org.json optString(JSON null) 会写入字面量 "null"，入口统一清洗
+        return None
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     return str(value)[:max_len]
@@ -195,8 +198,9 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                 stats["offices"]["skipped"] += 1
                 continue
             for key in ("province", "city", "county", "sitename", "zipcode", "jinrong", "address",
-                        "phone", "time", "site_suffix", "open_hours"):
+                        "phone", "time", "site_suffix", "open_hours", "deleted_at"):
                 item[key] = _sanitize_text(item.get(key), 300)
+            item["update_time"] = _sanitize_text(item.get("update_time"), 40)
             uid = str(raw.get("uid") or "")
             nkey = (item["province"], item["city"], item["county"], item["sitename"])
             local = office_by_uid.get(uid) if uid else None
@@ -303,6 +307,7 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
             jing_info = _sanitize_text(raw.get("jing_information"), 5000)
             incoming_cards = (_sanitize_text(raw.get("jing_cards"), 20000)
                               if "jing_cards" in raw else None)
+            pm_deleted_at = _sanitize_text(raw.get("deleted_at"), 40)
             if local is not None:
                 local_ts = local["UpdatedAt"] or "0000-01-01T00:00:00.000Z"
                 wins = incoming_ts > local_ts
@@ -315,7 +320,7 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                         '"JingCards"=?, "Update_time"=?, "UpdatedAt"=?, "DeletedAt"=?, "PostOfficeUID"=? '
                         'WHERE "PostOfficeID"=?',
                         (status_ri, note, status_jing, jing_info, cards_value,
-                         raw.get("update_time") or today, incoming_ts, raw.get("deleted_at"), office_uid, office_id),
+                         raw.get("update_time") or today, incoming_ts, pm_deleted_at, office_uid, office_id),
                     )
                     stats["postmarks"]["updated"] += 1
                 else:
@@ -327,7 +332,7 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
                     '"UID","PostOfficeUID","UpdatedAt","DeletedAt") VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                     (office_id, status_ri, note, status_jing, jing_info, incoming_cards or "",
                      raw.get("update_time") or today, uid or uuid.uuid4().hex, office_uid, incoming_ts,
-                     raw.get("deleted_at")),
+                     pm_deleted_at),
                 )
                 stats["postmarks"]["added"] += 1
 
@@ -339,26 +344,28 @@ def apply_payload(db_path, payload: dict, server_device: Optional[str] = None) -
             if not uid:
                 continue
             incoming_ts = str(raw.get("updated_at") or "0000-01-01T00:00:00.000Z")[:40]
+            image_deleted_at = _sanitize_text(raw.get("deleted_at"), 40)
+            image_name = _sanitize_text(raw.get("name"), 80)
             local = image_by_uid.get(uid)
             if local is not None:
                 if incoming_ts > (local["UpdatedAt"] or "0000-01-01T00:00:00.000Z"):
-                    if raw.get("deleted_at"):
+                    if image_deleted_at:
                         conn.execute(
                             'UPDATE "Image" SET "DeletedAt"=?, "UpdatedAt"=?, "img"=NULL WHERE "ID"=?',
-                            (raw.get("deleted_at"), incoming_ts, local["ID"]),
+                            (image_deleted_at, incoming_ts, local["ID"]),
                         )
                         stats["images"]["updated"] += 1
-                    elif "name" in raw and raw.get("name") != (local["Name"] or ""):
+                    elif "name" in raw and (image_name or "") != (local["Name"] or ""):
                         conn.execute(
                             'UPDATE "Image" SET "Name"=?, "UpdatedAt"=? WHERE "ID"=?',
-                            (_sanitize_text(raw.get("name"), 80) or None, incoming_ts, local["ID"]),
+                            (image_name or None, incoming_ts, local["ID"]),
                         )
                         stats["images"]["updated"] += 1
                     else:
                         stats["images"]["skipped"] += 1
                 else:
                     stats["images"]["skipped"] += 1
-            elif raw.get("deleted_at"):
+            elif image_deleted_at:
                 stats["images"]["skipped"] += 1
             else:
                 # 仅元数据，图片二进制由 /api/image 单独上传

@@ -330,6 +330,20 @@ def merge_zip(db_path: str | Path, zip_path: str | Path, backup_dir: str | Path 
             offices = _read_jsonl(zf, "data/offices.jsonl")
             postmarks = _read_jsonl(zf, "data/postmarks.jsonl")
             images = _read_jsonl(zf, "data/images.jsonl")
+            # 旧版安卓导出的同步包可能把 JSON null 误写成字面量 "null"（如 site_suffix/address/name）。
+            for item in offices:
+                for key in ("province", "city", "county", "sitename", "zipcode", "jinrong",
+                            "address", "phone", "time", "site_suffix", "open_hours", "update_time", "deleted_at"):
+                    if isinstance(item.get(key), str) and item[key].strip().lower() == "null":
+                        item[key] = None
+            for item in postmarks:
+                for key in ("note", "jing_information", "jing_cards", "update_time", "deleted_at"):
+                    if isinstance(item.get(key), str) and item[key].strip().lower() == "null":
+                        item[key] = None
+            for item in images:
+                for key in ("name", "deleted_at", "update_time"):
+                    if isinstance(item.get(key), str) and item[key].strip().lower() == "null":
+                        item[key] = None
 
             for item in offices:
                 if not item.get("deleted_at") and regions.is_excluded_province(item.get("province")):

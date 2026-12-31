@@ -1,12 +1,20 @@
-# 邮戳集邮册（StampAlbum）v3.2.7
+# 邮戳集邮册（StampAlbum）v3.2.8
 
-集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.7 修复安卓端旧库升级闪退、局域网互补全国网点后的重复与重复上传、旧随机 UID 合并卡住问题，并为安卓端局域网同步增加分阶段计数与百分比进度条、PC 端「传输动态」增加快照与批次接收进度。v3.2.6 修复 PC 端保存/写库卡顿；v3.2.5 起仅保留**中国大陆 31 个省级行政区**并自动后台补齐全国网点记录。
+集邮网点与跑戳记录管理系统：PC 端（PySide6 + QFluentWidgets，Fluent 风格）与安卓端（Kotlin + Jetpack Compose，Material 3 Expressive）同步升级，功能尽量一致。v3.2.8 修复安卓端从电脑同步/下载数据后名称后缀、地址、电话、备注、图片名等空字段显示为字面量 `null` 的问题，并在双端升级时无损清理历史 `"null"` 字面量（数据库 schema v6）。v3.2.7 修复安卓端旧库升级闪退、局域网互传稳定性与同步进度显示；v3.2.6 修复 PC 端保存/写库卡顿；v3.2.5 起仅保留**中国大陆 31 个省级行政区**并自动后台补齐全国网点记录。
 
 - **PC**：Windows，PySide6 6.11 + QFluentWidgets 1.11，浅色 / 深色主题
 - **安卓**：Android 8.0+（minSdk 26），Jetpack Compose + Material 3，浅色 / 深色 / 跟随系统
-- **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / ImageMeta / SyncLog；数据库 schema v5，旧 v3/v3.1/v4 库启动时自动备份并无损升级
+- **数据库**：SQLite（WAL），表 PostOfficeInformation / Postmark / Image / ImageMeta / SyncLog；数据库 schema v6（启动清理历史 `"null"` 字面量），旧 v3/v3.1/v4/v5 库启动时自动备份并无损升级
 - **同步**：同步包 v2（zip + SHA-256 + 增量 + 软删除）与局域网直传 v2（gzip + ETag + HMAC + 戳图 + 长期信任免配对码），双端互通；营业日程、营业时间、风景戳/文化日戳条目及关联图片（按 `Image.UID`）、图片自定义名称全部随同步传播
 - **应用更新**：PC 与安卓内置更新模块，从 GitHub / Gitee Release 发现新版本、下载并校验 SHA-256，PC 自替换重启、安卓调起系统安装
+
+## v3.2.8 亮点（详见 [docs/release-notes-v3.2.8.md](docs/release-notes-v3.2.8.md) 与 [docs/v3.2.8-test-report.md](docs/v3.2.8-test-report.md)）
+
+| 方向 | 落地 |
+| --- | --- |
+| 名称后缀显示 `null` 修复 | 根因是安卓 `org.json` 的 `optString()` 把 JSON `null` 读成字面量 `"null"` 并写入数据库；新增 `textOrNull`/`textOrEmpty` 空值安全读取，覆盖快照合并、官网接口、同步包、更新检查等全部 JSON 入口 |
+| 历史数据无损清理 | 安卓数据库 v5→v6、PC schema v5→v6 升级时自动把所有收件/历史记录中整格恰为 `null` 的字段恢复为 SQL `NULL`，不修改真实内容与 `UpdatedAt`；PC 局域网接收与同步包导入同时清洗旧客户端的 `"null"` |
+| 测试与发布 | PC pytest **82 passed**、安卓 JVM **29 passed**；模拟器 v5 旧库覆盖升级实测通过（正常后缀与图片二进制保留，`"null"` 残留为 0）；PC 部署 `集邮管理系统-v3.2.8.exe` 并删除旧版 |
 
 ## v3.2.7 亮点（详见 [docs/release-notes-v3.2.7.md](docs/release-notes-v3.2.7.md) 与 [docs/v3.2.7-test-report.md](docs/v3.2.7-test-report.md)）
 
@@ -172,13 +180,15 @@
 ## 应用程序内更新
 
 - 入口：PC「设置 → 应用更新」，安卓「设置 → 应用更新」；更新源可选自动（Gitee + GitHub）、仅 Gitee、仅 GitHub；支持打开设置/启动时自动检查。
-- Release 资产命名：`StampAlbum-3.2.7-PC.exe`、`StampAlbum-3.2.7-Android.apk`、`StampAlbum-3.2.7-Android-debug.apk`、`SHA256SUMS.txt`。
+- Release 资产命名：`StampAlbum-3.2.8-PC.exe`、`StampAlbum-3.2.8-Android.apk`、`StampAlbum-3.2.8-Android-debug.apk`、`SHA256SUMS.txt`。
 - 安全：只接受 HTTPS 资产链接；下载先写 `.part`，APK 检查 ZIP 文件头；Release 附带校验文件时强制比对 SHA-256，不匹配立即删除；PC 安装脚本做 PID 等待与重试并记录 `apply_update.log`；安卓通过 FileProvider 授权安装。
 - 发布：`scripts/publish_release.ps1` 可把 `dist/` 资产发布到 Gitee 与 GitHub Release。
 
 ## 目录文档
 
 - [docs/design-research.md](docs/design-research.md) — 界面、同步与并发调研
+- [docs/v3.2.8-test-report.md](docs/v3.2.8-test-report.md) — v3.2.8 测试总结
+- [docs/release-notes-v3.2.8.md](docs/release-notes-v3.2.8.md) — v3.2.8 Release 说明
 - [docs/v3.2.7-test-report.md](docs/v3.2.7-test-report.md) — v3.2.7 测试总结
 - [docs/release-notes-v3.2.7.md](docs/release-notes-v3.2.7.md) — v3.2.7 Release 说明
 - [docs/v3.2.6-test-report.md](docs/v3.2.6-test-report.md) — v3.2.6 测试总结

@@ -9,6 +9,7 @@
 - v4：周一至周日营业标记（OpenMon..OpenSun）、官网营业时间 OpenHours、
       景图戳卡命名 JingCards、图片自定义名称 Image.Name（不再新增地图坐标列）
 - v5：剔除港澳台旧库残留（软删除保留同步墓碑，并清理关联景戳/戳图大字段）
+- v6：无损清理旧版手机同步误写入的字面量 "null"（网点后缀、地址、备注、图片名等）
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from typing import Callable, Optional
 
 from . import regions, schedule
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def stable_uid(kind: str, *parts: str) -> str:
@@ -245,6 +246,32 @@ def purge_excluded_provinces(conn: sqlite3.Connection, now: Optional[str] = None
     return len(ids)
 
 
+NULL_LITERAL_COLUMNS = {
+    "PostOfficeInformation": ["ZipCode", "Jinrong", "Address", "Phone", "Time", "SiteSuffix", "OpenHours", "DeletedAt"],
+    "Postmark": ["Note", "JingInformation", "JingCards", "DeletedAt"],
+    "Image": ["Name", "DeletedAt"],
+    "ImageMeta": ["Name", "DeletedAt"],
+}
+
+
+def cleanup_null_literals(conn: sqlite3.Connection) -> int:
+    """无损清理历史版本安卓端 org.json optString(null) 误写入的字面量 "null"。
+
+    只匹配整格恰为 null（忽略大小写和首尾空白）的文本，不修改真实内容和 UpdatedAt。
+    """
+    cleaned = 0
+    for table, columns in NULL_LITERAL_COLUMNS.items():
+        for column in columns:
+            try:
+                cur = conn.execute(
+                    f'UPDATE "{table}" SET "{column}" = NULL WHERE lower(trim("{column}")) = \'null\''
+                )
+                cleaned += max(0, cur.rowcount or 0)
+            except sqlite3.Error:
+                continue
+    return cleaned
+
+
 def quick_check(conn: sqlite3.Connection) -> tuple[bool, str]:
     try:
         row = conn.execute("PRAGMA quick_check").fetchone()
@@ -261,6 +288,7 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
     conn = connect(db_path)
     report = {"offices": 0, "postmarks": 0, "images": 0, "hashed": 0,
               "schedules": 0, "schema_before": 0, "excluded_removed": 0,
+              "null_literals_cleaned": 0,
               "orphan_postmarks": 0, "orphan_images": 0, "wal": False}
     try:
         try:
@@ -298,6 +326,8 @@ def migrate(db_path: str | Path, progress: Optional[Callable[[str, int, int], No
         conn.executescript(TRIGGER_SQL)
 
         now = utc_now()
+        report["null_literals_cleaned"] = cleanup_null_literals(conn)
+        conn.commit()
 
         # 1) 网点：补齐 UID / UpdatedAt / Favorite，并从旧版 Time 文本无损回填 7 天营业标记
         rows = conn.execute(

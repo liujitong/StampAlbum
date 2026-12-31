@@ -142,8 +142,8 @@ object OfficialApi {
 
     fun fetchSingle(province: String, city: String, county: String, sitename: String): JSONObject? {
         val list = fetchRegion(province, city, county, sitename)
-        return list.firstOrNull { (it.optString("sitename")).contains(sitename) }
-            ?: list.firstOrNull { val n = it.optString("sitename"); n.isNotBlank() && (sitename.contains(n) || n.contains(sitename)) }
+        return list.firstOrNull { it.textOrEmpty("sitename").contains(sitename) }
+            ?: list.firstOrNull { val n = it.textOrEmpty("sitename"); n.isNotBlank() && (sitename.contains(n) || n.contains(sitename)) }
             ?: list.firstOrNull()
     }
 
@@ -151,15 +151,15 @@ object OfficialApi {
         val flags = Schedule.parseFlagsFromJson(item.optJSONArray("dayFlags"))
         val hours = Schedule.pickOfficialHours(item)
         return OfficialFields(
-            province = item.optString("province").trim(),
-            city = item.optString("cities").trim(),
-            county = item.optString("county").trim(),
-            sitename = item.optString("sitename").trim(),
-            suffix = item.optString("sitenameSuffix").trim(),
-            zipcode = item.optString("zipcode").trim(),
-            address = item.optString("address").trim(),
-            jinrong = item.optString("flagjr").ifBlank { "否" },
-            phone = item.optString("phone").trim(),
+            province = item.textOrEmpty("province").trim(),
+            city = item.textOrEmpty("cities").trim(),
+            county = item.textOrEmpty("county").trim(),
+            sitename = item.textOrEmpty("sitename").trim(),
+            suffix = item.textOrEmpty("sitenameSuffix").trim(),
+            zipcode = item.textOrEmpty("zipcode").trim(),
+            address = item.textOrEmpty("address").trim(),
+            jinrong = item.textOrEmpty("flagjr").ifBlank { "否" },
+            phone = item.textOrEmpty("phone").trim(),
             time = Schedule.summarize(flags, hours),
             openDays = flags,
             openHours = hours,

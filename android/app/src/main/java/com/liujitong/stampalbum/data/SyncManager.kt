@@ -200,7 +200,7 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
         ZipOutputStream(FileOutputStream(tmp)).use { zos ->
             val manifest = JSONObject().apply {
                 put("format", FORMAT); put("version", VERSION); put("app", "StampAlbum")
-                put("app_version", "3.2.7")
+                put("app_version", "3.2.8")
                 put("exported_at", StampDb.nowIso()); put("device_id", helper.deviceId())
                 put("device_name", helper.deviceName())
                 put("image_mode", if (compressImages) "compressed" else "original")
@@ -293,14 +293,14 @@ class SyncManager(private val helper: StampDb, private val repo: Repository) {
                 db.execSQL("VACUUM INTO '${target.absolutePath.replace("'", "''")}'")
                 backupPath = target.absolutePath
             }
-            val remoteDevice = manifest.optString("device_id")
+            val remoteDevice = manifest.textOrEmpty("device_id")
             val localDevice = helper.deviceId()
 
             val report = MergeReport(
-                manifest.optString("exported_at"), manifest.optString("device_name"),
-                manifest.optString("image_mode"), packCounts, MergeCounts(), MergeCounts(), MergeCounts(),
+                manifest.textOrEmpty("exported_at"), manifest.textOrEmpty("device_name"),
+                manifest.textOrEmpty("image_mode"), packCounts, MergeCounts(), MergeCounts(), MergeCounts(),
                 backup = backupPath,
-                incrementalSince = manifest.optString("incremental_since").takeIf { !manifest.isNull("incremental_since") } ?: "",
+                incrementalSince = manifest.textOrEmpty("incremental_since"),
             )
 
             db.beginTransaction()

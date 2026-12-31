@@ -15,7 +15,8 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
     companion object {
         const val DB_NAME = "Post.db"
         // v5：清理港澳台旧库残留（软删除墓碑），与 PC v3.2.5 对齐
-        const val VERSION = 5
+        // v6：无损清理旧版同步/官网接口因 org.json 特性误写入的 "null" 字面量
+        const val VERSION = 6
         private val ISO = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'")
             .withZone(ZoneOffset.UTC)
 
@@ -207,8 +208,28 @@ class StampDb(val context: Context) : SQLiteOpenHelper(context, DB_NAME, null, V
         values.put("Key", "schema_version"); values.put("Value", VERSION.toString())
         db.insertWithOnConflict("AppMeta", null, values, SQLiteDatabase.CONFLICT_REPLACE)
         db.execSQL("PRAGMA user_version = $VERSION")
+        cleanupNullLiterals(db)
         // 补齐旧库字段（如果用户直接放入了旧版 Post.db）
         fillMissing(db, now)
+    }
+
+    private fun cleanupNullLiterals(db: SQLiteDatabase) {
+        // Android 的 org.json 在 JSON null 上调用 optString 会得到字符串 "null"；旧版同步把网点后缀、
+        // 地址、电话、跑戳备注、图片名称等写成了字面量 "null"。只清理整格恰为 null（忽略大小写和空白）的字段，
+        // 不触碰任何真实内容，也不改动 UpdatedAt，避免制造无意义的同步差异。
+        val targets = listOf(
+            "PostOfficeInformation" to listOf("ZipCode", "Jinrong", "Address", "Phone", "Time", "SiteSuffix", "OpenHours", "DeletedAt"),
+            "Postmark" to listOf("Note", "JingInformation", "JingCards", "DeletedAt"),
+            "Image" to listOf("Name", "DeletedAt"),
+        )
+        for ((table, columns) in targets) {
+            for (column in columns) {
+                try {
+                    db.execSQL("UPDATE \"$table\" SET \"$column\"=NULL WHERE lower(trim(\"$column\"))='null'")
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun fillMissing(db: SQLiteDatabase, now: String) {

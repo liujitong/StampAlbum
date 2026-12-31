@@ -137,9 +137,9 @@ object Scenes {
             val entries = ArrayList<SceneEntry>()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val name = cleanName(item.optString("name", ""))
-                val image = cleanUid(item.optString("image", ""))
-                val legacy = cleanLegacy(item.optString("legacy", ""))
+                val name = cleanName(item.textOrEmpty("name"))
+                val image = cleanUid(item.textOrEmpty("image"))
+                val legacy = cleanLegacy(item.textOrEmpty("legacy"))
                 val qty = cleanQty(item.optInt("qty", 1))
                 if (name.isEmpty() && image.isEmpty() && legacy.isEmpty()) continue
                 entries.add(SceneEntry(name, image, legacy, qty))

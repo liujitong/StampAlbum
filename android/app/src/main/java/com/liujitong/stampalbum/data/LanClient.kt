@@ -50,18 +50,18 @@ object LanClient {
         val all = trustPrefs(context).all
         return all.values.mapNotNull { value ->
             val raw = value as? String ?: return@mapNotNull null
-            runCatching { JSONObject(raw) }.getOrNull()?.takeIf { it.optString("secret").isNotBlank() }
+            runCatching { JSONObject(raw) }.getOrNull()?.takeIf { it.textOrEmpty("secret").isNotBlank() }
         }
     }
 
     fun trustedIds(context: Context): Set<String> =
-        trustedRecords(context).map { it.optString("device_id") }.filter { it.isNotBlank() }.toSet()
+        trustedRecords(context).map { it.textOrEmpty("device_id") }.filter { it.isNotBlank() }.toSet()
 
     fun loadTrustSecret(context: Context, pcDeviceId: String): String? {
         if (pcDeviceId.isBlank()) return null
         return runCatching {
             val raw = trustPrefs(context).getString("trust_$pcDeviceId", null)
-            if (raw.isNullOrBlank()) null else JSONObject(raw).optString("secret").takeIf { it.isNotBlank() }
+            if (raw.isNullOrBlank()) null else JSONObject(raw).textOrEmpty("secret").takeIf { it.isNotBlank() }
         }.getOrNull()
     }
 
@@ -139,10 +139,10 @@ object LanClient {
             )
             if (code !in 200..299) return null
             val json = JSONObject(String(bytes, Charsets.UTF_8))
-            if (json.optString("app") != "StampAlbum") return null
+            if (json.textOrEmpty("app") != "StampAlbum") return null
             LanPeer(
-                json.optString("name").ifBlank { host }, host, port,
-                json.optString("device_id"),
+                json.textOrEmpty("name").ifBlank { host }, host, port,
+                json.textOrEmpty("device_id"),
             )
         }.getOrNull()
     }
@@ -159,7 +159,7 @@ object LanClient {
 
         if (context != null) {
             trustedRecords(context).forEach { rec ->
-                val host = rec.optString("host")
+                val host = rec.textOrEmpty("host")
                 val port = rec.optInt("port", 8765)
                 if (host.isNotBlank()) savedHosts.add(host to port)
             }
@@ -206,11 +206,11 @@ object LanClient {
                     }
                     val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
                     val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
-                    if (json.optString("app") != "StampAlbum") continue
+                    if (json.textOrEmpty("app") != "StampAlbum") continue
                     val ip = packet.address.hostAddress ?: continue
                     val peer = LanPeer(
-                        json.optString("name").ifBlank { ip }, ip, json.optInt("port", 8765),
-                        json.optString("device_id"),
+                        json.textOrEmpty("name").ifBlank { ip }, ip, json.optInt("port", 8765),
+                        json.textOrEmpty("device_id"),
                     )
                     found["$ip:${peer.port}"] = peer
                 }
@@ -271,7 +271,7 @@ object LanClient {
     private fun errorMessage(bytes: ByteArray, code: Int): String {
         val text = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
         val json = runCatching { JSONObject(text) }.getOrNull()
-        return json?.optString("error")?.takeIf { it.isNotBlank() } ?: "HTTP $code"
+        return json?.textOrEmpty("error")?.takeIf { it.isNotBlank() } ?: "HTTP $code"
     }
 
     fun handshake(
@@ -288,7 +288,7 @@ object LanClient {
             mapOf("Content-Type" to "application/json; charset=utf-8"))
         if (code !in 200..299) {
             val json = runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrNull()
-            val message = json?.optString("error")?.takeIf { it.isNotBlank() } ?: errorMessage(bytes, code)
+            val message = json?.textOrEmpty("error")?.takeIf { it.isNotBlank() } ?: errorMessage(bytes, code)
             if (json?.optBoolean("trust_failed") == true) throw LanTrustExpiredException(message)
             throw IllegalStateException(message)
         }
@@ -348,7 +348,7 @@ object LanClient {
         if (name.isNotBlank()) headers["X-Image-Name"] = URLEncoder.encode(name, "UTF-8")
         val (code, response, _) = request("POST", "http://$host:$port/api/image", bytes, headers, readTimeout = 120000)
         if (code !in 200..299) throw IllegalStateException(errorMessage(response, code))
-        return runCatching { JSONObject(String(response, Charsets.UTF_8)).optString("result") }.getOrDefault("added")
+        return runCatching { JSONObject(String(response, Charsets.UTF_8)).textOrEmpty("result") }.getOrDefault("added")
     }
 
     private fun Cursor.text(column: String): String? {
@@ -376,8 +376,8 @@ object LanClient {
         val modelName = android.os.Build.MODEL ?: "Android"
         // 先读取电脑端公开信息，用 device_id 查找本机保存的信任密钥（不传输 PIN）
         val pcInfo = fetchInfo(host, port)
-        val pcId = pcInfo.optString("device_id")
-        val pcName = pcInfo.optString("device_name").ifBlank { pcInfo.optString("name").ifBlank { host } }
+        val pcId = pcInfo.textOrEmpty("device_id")
+        val pcName = pcInfo.textOrEmpty("device_name").ifBlank { pcInfo.textOrEmpty("name").ifBlank { host } }
         val savedSecret = loadTrustSecret(context, pcId)
         var handshake: JSONObject
         if (!savedSecret.isNullOrBlank()) {
@@ -397,7 +397,7 @@ object LanClient {
             p("首次配对中…", 0.02f)
             handshake = handshake(host, port, pin, localDevice, modelName, null)
         }
-        val freshSecret = handshake.optString("device_secret")
+        val freshSecret = handshake.textOrEmpty("device_secret")
         if (freshSecret.isNotBlank() && pcId.isNotBlank()) {
             saveTrust(context, pcId, freshSecret, pcName, host, port)
         }
@@ -405,19 +405,19 @@ object LanClient {
         p("正在获取电脑端快照…", 0.05f)
         val snapshot = fetchSnapshot(host, port, token)
         p("已获取电脑端快照，准备合并…", 0.20f)
-        val remoteDevice = snapshot.optString("device_id")
-        val remoteName = snapshot.optString("device_name").ifBlank { host }
+        val remoteDevice = snapshot.textOrEmpty("device_id")
+        val remoteName = snapshot.textOrEmpty("device_name").ifBlank { host }
         val remoteOffices = mutableMapOf<String, JSONObject>()
         snapshot.optJSONArray("offices")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> remoteOffices[o.optString("uid")] = o }
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> remoteOffices[o.textOrEmpty("uid")] = o }
         }
         val remotePms = mutableMapOf<String, JSONObject>()
         snapshot.optJSONArray("postmarks")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> remotePms[o.optString("office_uid")] = o }
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> remotePms[o.textOrEmpty("office_uid")] = o }
         }
         val remoteImages = mutableMapOf<String, JSONObject>()
         snapshot.optJSONArray("images")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> remoteImages[o.optString("uid")] = o }
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> remoteImages[o.textOrEmpty("uid")] = o }
         }
 
         var pulled = 0; var pushed = 0; var conflicts = 0; var imagesDown = 0; var imagesUp = 0
@@ -448,13 +448,13 @@ object LanClient {
                 if (mergedOffices % 1000 == 0 || mergedOffices == remoteOffices.size) {
                     p("正在合并网点 $mergedOffices/${remoteOffices.size}…", 0.20f + 0.35f * mergedOffices / maxOf(1, remoteOffices.size))
                 }
-                val incomingTs = ts(item.optString("updated_at").takeIf { it.isNotBlank() })
-                val deleted = item.optString("deleted_at").takeIf { it.isNotBlank() && !item.isNull("deleted_at") }
-                if (deleted == null && Regions.isExcludedProvince(item.optString("province"))) return@forEach
-                val p = item.optString("province").trim()
-                val ci = item.optString("city").trim()
-                val co = item.optString("county").trim()
-                val sn = item.optString("sitename").trim()
+                val incomingTs = ts(item.textOrNull("updated_at")?.takeIf { it.isNotBlank() })
+                val deleted = item.textOrNull("deleted_at")?.takeIf { it.isNotBlank() }
+                if (deleted == null && Regions.isExcludedProvince(item.textOrEmpty("province"))) return@forEach
+                val p = item.textOrEmpty("province").trim()
+                val ci = item.textOrEmpty("city").trim()
+                val co = item.textOrEmpty("county").trim()
+                val sn = item.textOrEmpty("sitename").trim()
                 val nkey = officeKey(p, ci, co, sn)
                 var local = localByUid[uid]
                 if (local == null && uid.isBlank()) return@forEach
@@ -479,14 +479,14 @@ object LanClient {
                 val values = ContentValues().apply {
                     put("Province", p); put("City", ci)
                     put("County", co); put("Sitename", sn)
-                    put("ZipCode", item.optString("zipcode")); put("Jinrong", item.optString("jinrong"))
-                    put("Address", item.optString("address")); put("Phone", item.optString("phone"))
-                    put("Time", item.optString("time")); put("SiteSuffix", item.optString("site_suffix"))
-                    put("Update_time", item.optString("update_time").ifBlank { today })
+                    put("ZipCode", item.textOrNull("zipcode")); put("Jinrong", item.textOrNull("jinrong"))
+                    put("Address", item.textOrNull("address")); put("Phone", item.textOrNull("phone"))
+                    put("Time", item.textOrNull("time")); put("SiteSuffix", item.textOrNull("site_suffix"))
+                    put("Update_time", item.textOrEmpty("update_time").ifBlank { today })
                     put("UpdatedAt", incomingTs)
                     if (deleted == null) putNull("DeletedAt") else put("DeletedAt", deleted)
                     put("Favorite", item.optInt("favorite", 0))
-                    if (item.has("open_hours")) put("OpenHours", item.optString("open_hours")) else if (local == null) putNull("OpenHours")
+                    if (item.has("open_hours")) put("OpenHours", item.textOrNull("open_hours")) else if (local == null) putNull("OpenHours")
                     if (item.has("open_days")) {
                         val arr = item.optJSONArray("open_days")
                         val flags = Schedule.emptyFlags().toMutableList()
@@ -542,21 +542,23 @@ object LanClient {
                     p("正在合并跑戳记录 $mergedPms/${remotePms.size}…", 0.55f + 0.10f * mergedPms / maxOf(1, remotePms.size))
                 }
                 val officeId = officeIdByUid[officeUid] ?: return@forEach
-                val incomingTs = ts(item.optString("updated_at"))
+                val incomingTs = ts(item.textOrNull("updated_at"))
                 val local = pmByOffice[officeId]
                 var wins = local == null || incomingTs > local.ts ||
                     (incomingTs == local.ts && remoteDevice.isNotBlank() && localDevice.isNotBlank() && remoteDevice > localDevice)
                 if (local != null && incomingTs == local.ts) conflicts += 0
                 if (!wins) return@forEach
+                val deletedAt = item.textOrNull("deleted_at")?.takeIf { it.isNotBlank() }
                 val values = ContentValues().apply {
                     put("PostOfficeID", officeId)
                     put("Status_ri", item.optInt("status_ri")); put("Status_jing", item.optInt("status_jing"))
-                    put("Note", item.optString("note")); put("JingInformation", item.optString("jing_information"))
-                    if (item.has("jing_cards")) put("JingCards", item.optString("jing_cards")) else if (local == null) put("JingCards", "")
-                    put("Update_time", item.optString("update_time").ifBlank { today })
+                    put("Note", item.textOrNull("note")); put("JingInformation", item.textOrNull("jing_information"))
+                    if (item.has("jing_cards")) put("JingCards", item.textOrEmpty("jing_cards")) else if (local == null) put("JingCards", "")
+                    put("Update_time", item.textOrEmpty("update_time").ifBlank { today })
                     put("UpdatedAt", incomingTs); put("PostOfficeUID", officeUid)
-                    if (item.optString("deleted_at").isNotBlank() && !item.isNull("deleted_at")) put("DeletedAt", item.optString("deleted_at")) else putNull("DeletedAt")
-                    if (item.optString("uid").isNotBlank()) put("UID", item.optString("uid"))
+                    if (deletedAt != null) put("DeletedAt", deletedAt) else putNull("DeletedAt")
+                    val pmUid = item.textOrEmpty("uid")
+                    if (pmUid.isNotBlank()) put("UID", pmUid)
                     else if (local == null) put("UID", StampDb.uuid())
                 }
                 if (local == null) {
@@ -580,9 +582,9 @@ object LanClient {
             }
             remoteImages.forEach { (uid, item) ->
                 val local = localImages[uid]
-                val remoteTs = ts(item.optString("updated_at"))
-                val remoteDeleted = item.optString("deleted_at").takeIf { !item.isNull("deleted_at") && it.isNotBlank() }
-                val remoteName = item.optString("name").trim().take(80)
+                val remoteTs = ts(item.textOrNull("updated_at"))
+                val remoteDeleted = item.textOrNull("deleted_at")?.takeIf { it.isNotBlank() }
+                val remoteName = item.textOrEmpty("name").trim().take(80)
                 when {
                     local == null && remoteDeleted == null && item.optBoolean("has_blob") -> downloadList.add(uid)
                     local != null && remoteDeleted != null && remoteTs > local.ts -> {
@@ -610,18 +612,18 @@ object LanClient {
             val item = remoteImages[uid] ?: continue
             p("正在下载戳图 ${imagesDown + 1}/${downloadList.size}…", 0.66f + 0.09f * (imagesDown + 1) / maxOf(1, downloadList.size))
             val (bytes, headerSha, headerName) = downloadImage(host, port, token, uid)
-            val expected = item.optString("sha256")
+            val expected = item.textOrEmpty("sha256")
             val actual = StampDb.sha256(bytes)
             if ((expected.isNotBlank() && expected != actual) || (headerSha.isNotBlank() && headerSha != actual)) continue
-            val officeUid = item.optString("office_uid")
+            val officeUid = item.textOrEmpty("office_uid")
             val officeId = db.rawQuery("SELECT ID FROM PostOfficeInformation WHERE UID=?", arrayOf(officeUid)).use {
                 if (it.moveToFirst()) it.getLong(0) else null
             } ?: continue
             val existing = localImages[uid]
-            val imageName = (headerName.ifBlank { item.optString("name") }).trim().take(80)
+            val imageName = (headerName.ifBlank { item.textOrEmpty("name") }).trim().take(80)
             val values = ContentValues().apply {
                 put("PostOfficeID", officeId); put("PostOfficeUID", officeUid); put("img", bytes)
-                put("SHA256", actual); put("UpdatedAt", ts(item.optString("updated_at"))); putNull("DeletedAt")
+                put("SHA256", actual); put("UpdatedAt", ts(item.textOrNull("updated_at"))); putNull("DeletedAt")
                 if (imageName.isBlank()) putNull("Name") else put("Name", imageName)
             }
             if (existing == null && !uid.isBlank()) {
@@ -640,7 +642,7 @@ object LanClient {
         val pushImages = JSONArray()
         val liveImages = mutableListOf<JSONObject>()
         // 仅用于推送前的差异判断，避免同时间戳但内容相同的记录被反复上传
-        fun jstr(o: JSONObject?, key: String): String = if (o == null || o.isNull(key)) "" else o.optString(key)
+        fun jstr(o: JSONObject?, key: String): String = o?.textOrEmpty(key) ?: ""
         fun officeDiffers(local: JSONObject, remote: JSONObject): Boolean {
             val fields = listOf("province", "city", "county", "sitename", "zipcode", "jinrong", "address",
                 "phone", "time", "site_suffix", "update_time", "deleted_at", "open_hours")
@@ -676,7 +678,7 @@ object LanClient {
                     put("favorite", c.intOr("Favorite", 0))
                 }
                 val need = if (remote == null) true else {
-                    val remoteTs = ts(remote.optString("updated_at"))
+                    val remoteTs = ts(remote.textOrNull("updated_at"))
                     localTs > remoteTs ||
                         (localTs == remoteTs && localDevice > remoteDevice && officeDiffers(obj, remote))
                 }
@@ -701,7 +703,7 @@ object LanClient {
                     put("deleted_at", c.text("DeletedAt"))
                 }
                 val need = if (remote == null) true else {
-                    val remoteTs = ts(remote.optString("updated_at"))
+                    val remoteTs = ts(remote.textOrNull("updated_at"))
                     localTs > remoteTs ||
                         (localTs == remoteTs && localDevice > remoteDevice && postmarkDiffers(obj, remote))
                 }
@@ -716,13 +718,13 @@ object LanClient {
                 val hasBlob = (c.getLong(6) > 0) && deleted == null
                 val localName = (c.getString(7) ?: "").trim()
                 val remote = remoteImages[uid]
-                val remoteTs = ts(remote?.optString("updated_at"))
+                val remoteTs = ts(remote?.textOrNull("updated_at"))
                 val remoteHasBlob = remote?.optBoolean("has_blob") == true
                 // 远端已有图片二进制且时间不早于本地时无需重传；同时间戳不能按 device_id 再判一次，
                 // 否则本机 device_id 字典序较大时会把整库图片重新上传一遍。
                 val remoteMissingBlob = hasBlob && (remote == null || !remoteHasBlob || localTs > remoteTs)
                 val needMeta = remote == null || localTs > remoteTs ||
-                    (localTs == remoteTs && (remoteHasBlob != hasBlob || remote.optString("name") != localName)) ||
+                    (localTs == remoteTs && (remoteHasBlob != hasBlob || remote.textOrEmpty("name") != localName)) ||
                     remoteMissingBlob
                 if (needMeta) {
                     pushImages.put(JSONObject().apply {
@@ -785,12 +787,12 @@ object LanClient {
         var uploadIndex = 0
         for (entry in liveImages) {
             uploadIndex++
-            val uid = entry.optString("uid")
+            val uid = entry.textOrEmpty("uid")
             val bytes = repo.imageBytes(entry.optLong("row_id")) ?: continue
             val sha = StampDb.sha256(bytes)
             p("正在上传戳图 $uploadIndex/$uploadTotal…", 0.97f + 0.03f * uploadIndex / maxOf(1, uploadTotal))
-            val result = uploadImage(host, port, token, uid, entry.optString("office_uid"), sha,
-                entry.optString("updated_at"), entry.optString("name"), bytes)
+            val result = uploadImage(host, port, token, uid, entry.textOrEmpty("office_uid"), sha,
+                entry.textOrEmpty("updated_at"), entry.textOrEmpty("name"), bytes)
             if (result == "added" || result == "updated") imagesUp++
         }
         runCatching { repo.addLog("lan", "局域网同步：从 $remoteName 拉取 $pulled 条，推送 $pushed 条，戳图下载 $imagesDown / 上传 $imagesUp") }

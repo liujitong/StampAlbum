@@ -22,7 +22,7 @@ object AppUpdater {
     const val GITHUB_API = "https://api.github.com/repos/liujitong/StampAlbum/releases?per_page=30"
     const val GITEE_RELEASES = "https://gitee.com/liujitong/StampAlbum/releases"
     const val GITHUB_RELEASES = "https://github.com/liujitong/StampAlbum/releases"
-    const val FALLBACK_VERSION = "3.2.7"
+    const val FALLBACK_VERSION = "3.2.8"
     const val MAX_ASSET_BYTES = 300L * 1024 * 1024
     private const val UA = "StampAlbum-Android/3.2 (https://gitee.com/liujitong/StampAlbum)"
     private const val BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -98,24 +98,31 @@ object AppUpdater {
     private fun fetchText(url: String, timeoutMs: Int = 15000): String =
         httpGet(url, timeoutMs).toString(Charsets.UTF_8)
 
+    private fun cleanAssetName(raw: String): String {
+        var name = raw.trim()
+        if (name.equals("null", ignoreCase = true)) return ""
+        if (name.endsWith(".null", ignoreCase = true)) name = name.dropLast(5)
+        return name.trim()
+    }
+
     fun normalizeRelease(obj: JSONObject, source: String): Release {
         val assets = mutableListOf<Asset>()
         val rawAssets = obj.optJSONArray("assets") ?: JSONArray()
         for (i in 0 until rawAssets.length()) {
             val item = rawAssets.optJSONObject(i) ?: continue
-            val browserUrl = item.optString("browser_download_url").trim()
-            val apiUrl = item.optString("url").trim()
+            val browserUrl = item.textOrEmpty("browser_download_url").trim()
+            val apiUrl = item.textOrEmpty("url").trim()
             // GitHub 的 API 资产地址在 github.com 下载域名受限的网络仍可用（需 Accept: octet-stream）
             val url = if (source == "github" && apiUrl.startsWith("https://api.github.com/") &&
                 apiUrl.contains("/releases/assets/")) apiUrl else browserUrl
-            val name = item.optString("name").trim().ifBlank { browserUrl.substringAfterLast('/') }
+            val name = cleanAssetName(item.textOrEmpty("name")).ifBlank { cleanAssetName(browserUrl.substringAfterLast('/')) }
             if (!url.startsWith("https://", ignoreCase = true) || name.isBlank()) continue
             assets.add(Asset(name, url, item.optLong("size", 0L)))
         }
         return Release(
-            tag = obj.optString("tag_name").trim().ifBlank { obj.optString("name").trim() },
-            name = obj.optString("name").trim(),
-            body = obj.optString("body").take(8000),
+            tag = obj.textOrEmpty("tag_name").trim().ifBlank { obj.textOrEmpty("name").trim() },
+            name = obj.textOrEmpty("name").trim(),
+            body = obj.textOrEmpty("body").take(8000),
             draft = obj.optBoolean("draft", false),
             prerelease = obj.optBoolean("prerelease", false),
             assets = assets,
@@ -208,14 +215,14 @@ object AppUpdater {
         val obj = JSONObject(json)
         val rel = obj.optJSONObject("release") ?: return null
         val tagObj = obj.optJSONObject("tag")
-        val tagName = tagObj?.optString("name").orEmpty().trim().ifBlank { fallbackTag }
+        val tagName = tagObj?.textOrEmpty("name").orEmpty().trim().ifBlank { fallbackTag }
         val assets = mutableListOf<Asset>()
         val files = rel.optJSONArray("attach_files") ?: JSONArray()
         for (i in 0 until files.length()) {
             val item = files.optJSONObject(i) ?: continue
             if (item.optBoolean("censor_failed", false)) continue
-            val name = item.optString("name").trim()
-            var url = item.optString("cli_download_url").trim()
+            val name = cleanAssetName(item.textOrEmpty("name"))
+            var url = item.textOrEmpty("cli_download_url").trim()
             if (url.startsWith("/")) url = "https://gitee.com$url"
             if (name.isNotBlank() && url.startsWith("https://", ignoreCase = true)) {
                 assets.add(Asset(name, url, item.optLong("size", 0L)))
@@ -224,8 +231,8 @@ object AppUpdater {
         if (tagName.isBlank()) return null
         return Release(
             tag = tagName,
-            name = rel.optString("title").trim().ifBlank { tagName },
-            body = rel.optString("description").take(8000),
+            name = rel.textOrEmpty("title").trim().ifBlank { tagName },
+            body = rel.textOrEmpty("description").take(8000),
             draft = false,
             prerelease = rel.optBoolean("is_prerelease", false),
             assets = assets,

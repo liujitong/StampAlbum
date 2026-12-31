@@ -99,11 +99,11 @@ object Schedule {
     }
 
     fun pickOfficialHours(item: JSONObject): String {
-        val open = normalizeHours(item.optString("opentime"))
+        val open = normalizeHours(item.textOrEmpty("opentime"))
         if (open.isNotBlank()) return open
-        val today = normalizeHours(item.optString("todayTime"))
+        val today = normalizeHours(item.textOrEmpty("todayTime"))
         if (today.isNotBlank()) return today
-        val legacy = normalizeHours(item.optString("yytime"))
+        val legacy = normalizeHours(item.textOrEmpty("yytime"))
         return if (legacy.isNotBlank() && legacy !in listOf("00:00", "00:00-00:00")) legacy else ""
     }
 

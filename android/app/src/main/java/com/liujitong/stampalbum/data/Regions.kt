@@ -36,13 +36,13 @@ object Regions {
             val out = mutableListOf<RegionProvince>()
             for (i in 0 until arr.length()) {
                 val p = arr.optJSONObject(i) ?: continue
-                val name = p.optString("name").trim()
+                val name = p.textOrEmpty("name").trim()
                 if (name.isBlank() || isExcludedProvince(name)) continue
                 val cities = mutableListOf<RegionCity>()
                 val cityArr = p.optJSONArray("cities")
                 if (cityArr != null) for (j in 0 until cityArr.length()) {
                     val c = cityArr.optJSONObject(j) ?: continue
-                    val cityName = c.optString("name").trim()
+                    val cityName = c.textOrEmpty("name").trim()
                     if (cityName.isNotBlank()) cities.add(RegionCity(cityName))
                 }
                 out.add(RegionProvince(name, cities))

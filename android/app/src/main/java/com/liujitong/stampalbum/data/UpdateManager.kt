@@ -73,25 +73,25 @@ data class UpdateState(
     companion object {
         fun fromJson(o: JSONObject): UpdateState {
             val logs = mutableListOf<String>()
-            o.optJSONArray("logs")?.let { arr -> for (i in 0 until arr.length()) logs.add(arr.optString(i)) }
+            o.optJSONArray("logs")?.let { arr -> for (i in 0 until arr.length()) logs.add(if (arr.isNull(i)) "" else arr.optString(i)) }
             val results = mutableListOf<UpdateJobResult>()
             o.optJSONArray("results")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val r = arr.optJSONObject(i) ?: continue
-                    results.add(UpdateJobResult(r.optString("region"), r.optBoolean("ok"), r.optInt("fetched"),
+                    results.add(UpdateJobResult(r.textOrEmpty("region"), r.optBoolean("ok"), r.optInt("fetched"),
                         r.optInt("added"), r.optInt("updated"), r.optInt("unchanged"), r.optInt("missing"),
-                        r.optString("error")))
+                        r.textOrEmpty("error")))
                 }
             }
             return UpdateState(
-                id = o.optString("id"), status = o.optString("status", "idle"), mode = o.optString("mode", "smart"),
+                id = o.textOrEmpty("id"), status = o.textOrEmpty("status").ifBlank { "idle" }, mode = o.textOrEmpty("mode").ifBlank { "smart" },
                 dryRun = o.optBoolean("dry_run"), concurrency = o.optInt("concurrency", 4),
                 totalJobs = o.optInt("total_jobs"), doneJobs = o.optInt("done_jobs"), fetched = o.optInt("fetched"),
                 added = o.optInt("added"), updated = o.optInt("updated"), unchanged = o.optInt("unchanged"),
                 missing = o.optInt("missing"), failed = o.optInt("failed"),
-                startedAt = o.optString("started_at"), finishedAt = o.optString("finished_at"),
+                startedAt = o.textOrEmpty("started_at"), finishedAt = o.textOrEmpty("finished_at"),
                 logs = logs, results = results,
-                autoFill = o.optBoolean("auto_fill"), autoFillReason = o.optString("auto_fill_reason"),
+                autoFill = o.optBoolean("auto_fill"), autoFillReason = o.textOrEmpty("auto_fill_reason"),
             )
         }
     }

@@ -1,5 +1,6 @@
 package com.liujitong.stampalbum.ui
 
+import com.liujitong.stampalbum.data.textOrEmpty
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -326,7 +327,7 @@ private fun LanPane(repo: Repository, onChanged: () -> Unit) {
     }
 
     fun trustedNames(): List<String> = LanClient.trustedRecords(appContext).map {
-        it.optString("name").ifBlank { it.optString("host") }.ifBlank { "已信任电脑" }
+        it.textOrEmpty("name").ifBlank { it.textOrEmpty("host") }.ifBlank { "已信任电脑" }
     }
     var trusted by remember { mutableStateOf(trustedNames()) }
 

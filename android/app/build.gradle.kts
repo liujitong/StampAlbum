@@ -19,8 +19,8 @@ android {
         applicationId = "com.liujitong.stampalbum"
         minSdk = 26
         targetSdk = 37
-        versionCode = 12
-        versionName = "3.2.7"
+        versionCode = 13
+        versionName = "3.2.8"
     }
 
     signingConfigs {
