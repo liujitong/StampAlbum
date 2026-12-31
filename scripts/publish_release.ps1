@@ -108,7 +108,7 @@ if (-not $SkipGitee) {
         $headers = @{ Accept = "application/json" }
         $apiBase = "https://gitee.com/api/v5/repos/$Owner/$Repo"
         $release = $null
-        try { $release = Invoke-RestMethod -Uri "$apiBase/releases/tags/$Tag" -Headers $headers -TimeoutSec 30 } catch { $release = $null }
+        try { $release = Invoke-RestMethod -Uri "$apiBase/releases/tags/$Tag`?access_token=$GiteeToken" -Headers $headers -TimeoutSec 30 } catch { $release = $null }
         if (-not $release) {
             $payload = @{
                 access_token = $GiteeToken
@@ -123,6 +123,17 @@ if (-not $SkipGitee) {
         } else {
             Write-Output "Gitee Release 已存在：$($release.tag_name) (id=$($release.id))，补传缺失附件"
         }
+        # 清理更早的 Gitee 发行版，只保留当前版本与最近 2 个历史版本，避免触发仓库 1GB 附件配额
+        try {
+            $allReleases = @(Invoke-RestMethod -Uri "$apiBase/releases?access_token=$GiteeToken&per_page=100" -Headers $headers -TimeoutSec 30)
+            $others = @($allReleases | Where-Object { $_.tag_name -ne $Tag } | Sort-Object -Property created_at -Descending)
+            foreach ($old in @($others | Select-Object -Skip 2)) {
+                Invoke-RestMethod -Method Delete -Uri "$apiBase/releases/$($old.id)?access_token=$GiteeToken" -Headers $headers -TimeoutSec 30 | Out-Null
+                Write-Output "Gitee 清理旧发行版：$($old.tag_name)（释放附件配额）"
+            }
+        } catch {
+            Write-Output "Gitee 清理旧发行版失败（忽略）：$($_.Exception.Message)"
+        }
         $existing = @{}
         if ($release.assets) { foreach ($a in $release.assets) { $existing[$a.name] = $true } }
         $uploaded = 0
@@ -131,8 +142,14 @@ if (-not $SkipGitee) {
             $path = Join-Path $dist $asset
             Write-Output "Gitee 上传 $asset ..."
             $uploadUrl = "$apiBase/releases/$($release.id)/attach_files"
-            & curl.exe -sS -L -X POST -H "Accept: application/json" -F "access_token=$GiteeToken" -F "file=@$path" $uploadUrl | Out-Null
+            $uploadRaw = (& curl.exe -sS -L -X POST -H "Accept: application/json" -F "access_token=$GiteeToken" -F "file=@$path" $uploadUrl 2>&1) -join "`n"
             if ($LASTEXITCODE -ne 0) { throw "Gitee 上传失败：$asset (curl exit $LASTEXITCODE)" }
+            $uploadResp = $null
+            try { $uploadResp = $uploadRaw | ConvertFrom-Json } catch { }
+            if (-not $uploadResp -or $uploadResp.message -or $uploadResp.name -ne $asset) {
+                $reason = if ($uploadResp -and $uploadResp.message) { $uploadResp.message } else { $uploadRaw }
+                throw "Gitee 上传失败：$asset -> $reason"
+            }
             Write-Output "  完成：$asset"
             $uploaded++
         }

@@ -77,5 +77,6 @@ Android：
       # GitHub 令牌也可由本机 git 凭据自动读取
 
 - 发布后验证：调用 `app_updater.check_for_update("3.2.7","auto","pc")` 应返回 `available=True, latest="3.2.8"`，且 `pick_asset` 选中对应平台资产。
+- Gitee 仓库附件总配额为 1GB：发布脚本会自动清理较早的 Gitee 发行版（保留当前版本与最近 2 个历史版本），并校验上传响应；若配额仍不足会直接报错，不再假报成功。本次已清理 v2.0.0～v3.2.6 共 9 个旧发行版。
 - 详细测试记录见 `docs/v3.2.8-test-report.md`。部署到工作目录时使用新文件名 `集邮管理系统-v3.2.8.exe`，确认 `Post.db`、`settings.json`、`backups/` 留在同目录后删除旧版 exe。
 - 数据库、备份、同步包、keystore、pfx、令牌不得上传。
